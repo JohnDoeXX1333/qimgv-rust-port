@@ -57,6 +57,9 @@ mod imp {
         pub scaling_filter: Cell<i32>,
         pub smooth_upscaling: Cell<bool>,
         pub draw_grid: Cell<bool>,
+        /// Showing animation frames: no pre-scaling, `smoothAnimatedImages` filtering.
+        pub animated: Cell<bool>,
+        pub smooth_animated: Cell<bool>,
         pub has_alpha: Cell<bool>,
         pub generation: Cell<u64>,
         /// Size of the pre-scale job in flight, if any.
@@ -148,6 +151,10 @@ mod imp {
     impl ImageCanvas {
         /// `selectTransformationMode` for the live (not pre-scaled) image.
         fn live_filter(&self, scale: f32) -> gsk::ScalingFilter {
+            if self.animated.get() {
+                let smooth = self.smooth_animated.get() && (scale <= 1.0 || self.smooth_upscaling.get());
+                return if smooth { gsk::ScalingFilter::Linear } else { gsk::ScalingFilter::Nearest };
+            }
             let nearest = self.scaling_filter.get() == 0
                 || (scale > 1.0 && !self.smooth_upscaling.get())
                 || (scale - 1.0).abs() < f32::EPSILON;
@@ -222,6 +229,25 @@ impl ImageCanvas {
     /// stays stale while the compositor sends no frame callbacks). Used by the capture hook.
     pub fn render_into(&self, snapshot: &gtk::Snapshot) {
         self.imp().snapshot(snapshot);
+    }
+
+    pub fn set_animated(&self, animated: bool) {
+        self.imp().animated.set(animated);
+        self.queue_draw();
+    }
+
+    pub fn set_smooth_animated(&self, smooth: bool) {
+        self.imp().smooth_animated.set(smooth);
+    }
+
+    /// Replaces the image with another frame of the same animation, keeping zoom and
+    /// position.
+    pub fn set_frame(&self, image: Arc<DecodedImage>) {
+        let imp = self.imp();
+        *imp.texture.borrow_mut() = Some(texture_from(&image));
+        *imp.scaled.borrow_mut() = None;
+        *imp.source.borrow_mut() = Some(image);
+        self.queue_draw();
     }
 
     /// `toggleTransparencyGrid`: until restart, as upstream.
@@ -299,7 +325,7 @@ impl ImageCanvas {
             let view = view.as_ref().expect("view exists");
             (view.scale(), view.scaled_size())
         };
-        if scale >= 1.0 || w < 1.0 || h < 1.0 {
+        if scale >= 1.0 || w < 1.0 || h < 1.0 || imp.animated.get() {
             return;
         }
         if imp

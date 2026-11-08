@@ -196,6 +196,25 @@ pub fn is_video_path(path: &Path) -> bool {
         .is_some_and(|e| VIDEO_EXTENSIONS.iter().any(|v| v.eq_ignore_ascii_case(e)))
 }
 
+/// Still and animated image extensions the decoders accept (M7).
+pub const IMAGE_EXTENSIONS: &[&str] = &[
+    "jpg", "jpeg", "jfif", "jpe", "png", "apng", "gif", "webp", "bmp", "dib", "tif", "tiff",
+    "ico", "tga", "pbm", "pgm", "ppm", "pnm", "pam", "qoi", "svg", "svgz", "avif", "heic",
+    "heif", "jxl",
+];
+
+/// Camera RAW extensions handed to rawler.
+pub const RAW_EXTENSIONS: &[&str] = &[
+    "dng", "cr2", "cr3", "crw", "nef", "nrw", "arw", "srf", "sr2", "orf", "rw2", "raf",
+    "pef", "srw", "erf", "3fr", "mrw", "mos", "kdc", "dcr", "iiq", "rwl",
+];
+
+pub fn is_image_path(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        IMAGE_EXTENSIONS.iter().chain(RAW_EXTENSIONS).any(|known| known.eq_ignore_ascii_case(e))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

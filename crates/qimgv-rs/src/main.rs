@@ -13,6 +13,7 @@ mod fileops;
 mod folder;
 mod gl;
 mod info;
+mod movie;
 mod navigation;
 mod thumbs;
 mod video;
@@ -221,6 +222,7 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) 
         settings.smooth_upscaling,
         settings.draw_transparency_grid,
     );
+    canvas.set_smooth_animated(settings.smooth_animated_images);
 
     let status = gtk::Label::new(None);
     status.add_css_class("status");
@@ -314,6 +316,7 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) 
         status: status.clone(),
         state: Rc::new(RefCell::new({
             let mut state = ViewerState::new(limit_mib);
+            state.jxl_animation = settings.jxl_animation;
             state.options = qimgv_dirmodel::ListOptions {
                 sorting_mode: settings.sorting_mode,
                 sort_folders: settings.sort_folders,
@@ -338,6 +341,7 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) 
         cursor_autohiding: settings.cursor_autohiding,
         use_preloader: settings.use_preloader,
         video: video_widgets,
+        movie: movie::Movie::default(),
         transfer,
         confirm_trash: settings.confirm_trash,
         confirm_delete: settings.confirm_delete,
@@ -541,7 +545,7 @@ fn open_index(ui: &Rc<Ui>, index: u32, from_folder: bool) {
 }
 
 /// Shows the current file synchronously (startup, as upstream's first load).
-pub(crate) fn load_current_sync(ui: &Ui) {
+pub(crate) fn load_current_sync(ui: &Rc<Ui>) {
     if ui.state.borrow().current_path().is_some_and(|p| qimgv_core::is_video_path(&p)) {
         return;
     }
@@ -570,6 +574,7 @@ pub(crate) fn load_current(ui: &Rc<Ui>) {
             state.original = None;
             state.edited = None;
         }
+        movie::stop(ui);
         video::play(ui, &path);
         info::update(ui);
         if let Some(index) = ui.state.borrow().model.as_ref().and_then(|m| m.index()) {
@@ -618,17 +623,17 @@ fn preload_neighbors(ui: &Rc<Ui>) {
 
 /// Decodes `path` on the GIO worker pool. `show` displays it if it is still current.
 fn decode_async(ui: &Rc<Ui>, path: PathBuf, show: bool) {
-    let limit = {
+    let (limit, jxl_animation) = {
         let mut state = ui.state.borrow_mut();
         if state.cache.contains_key(&path) || !state.loading.insert(path.clone()) {
             return;
         }
-        state.limit_bytes()
+        (state.limit_bytes(), state.jxl_animation)
     };
     let weak = Rc::downgrade(ui);
     glib::spawn_future_local(async move {
         let job_path = path.clone();
-        let result = gio::spawn_blocking(move || viewer::decode_file(&job_path, limit)).await;
+        let result = gio::spawn_blocking(move || viewer::decode_file(&job_path, limit, jxl_animation)).await;
         let Some(ui) = weak.upgrade() else {
             return;
         };
@@ -638,7 +643,8 @@ fn decode_async(ui: &Rc<Ui>, path: PathBuf, show: bool) {
             state.current_path().as_deref() == Some(path.as_path())
         };
         match result {
-            Ok(Ok(image)) => {
+            Ok(Ok(loaded)) => {
+                let image = loaded.image;
                 eprintln!("loaded {} ({}x{})", path.display(), image.width(), image.height());
                 let image = Arc::new(image);
                 let keep = {
@@ -646,7 +652,11 @@ fn decode_async(ui: &Rc<Ui>, path: PathBuf, show: bool) {
                     is_current || state.neighbors().contains(&path)
                 };
                 if keep {
-                    ui.state.borrow_mut().cache.insert(path.clone(), image.clone());
+                    let mut state = ui.state.borrow_mut();
+                    state.cache.insert(path.clone(), image.clone());
+                    if let Some(frames) = loaded.frames {
+                        state.frames.insert(path.clone(), Arc::new(frames));
+                    }
                 }
                 if is_current {
                     ui.state.borrow_mut().set_current_image(image.clone());
@@ -659,13 +669,21 @@ fn decode_async(ui: &Rc<Ui>, path: PathBuf, show: bool) {
     });
 }
 
-fn display(ui: &Ui, image: Arc<qimgv_core::DecodedImage>) {
+fn display(ui: &Rc<Ui>, image: Arc<qimgv_core::DecodedImage>) {
     if let Some(index) = ui.state.borrow().model.as_ref().and_then(|m| m.index()) {
         if ui.panel.is_attached() {
             ui.panel.select(index as u32);
         }
     }
+    movie::stop(ui);
     ui.canvas.show_image(image);
+    let frames = {
+        let state = ui.state.borrow();
+        state.current_path().and_then(|p| state.frames.get(&p).cloned())
+    };
+    if let Some(frames) = frames {
+        movie::start(ui, frames);
+    }
     ui.status.set_visible(false);
     ui.save_overlay.set_visible(false);
     info::update(ui);

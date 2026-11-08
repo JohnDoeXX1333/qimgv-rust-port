@@ -5,14 +5,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use qimgv_core::{DecodedImage, ImageDecoder};
+use qimgv_decode::formats::{decode_animation, Frame};
 use qimgv_decode::{DEFAULT_MEMORY_ALLOCATION_LIMIT_MIB, StaticDecoder};
 use qimgv_dirmodel::{DirectoryModel, ListOptions, Randomizer};
 
-/// Everything the window needs for the M1 viewer: the directory position and the decoder.
+/// The directory position and the decoded images the window shows.
 /// Config values land here in M2.
 pub struct ViewerState {
     pub model: Option<DirectoryModel>,
-    decoder: StaticDecoder,
     limit_bytes: u64,
     /// The decoded file and, after an edit, the unsaved result (`ImageStatic::image` and
     /// `imageEdited`).
@@ -23,6 +23,10 @@ pub struct ViewerState {
     pub cache: HashMap<PathBuf, Arc<DecodedImage>>,
     /// Files with a decode in flight.
     pub loading: HashSet<PathBuf>,
+    /// Animation frames of resident animated files.
+    pub frames: HashMap<PathBuf, Arc<Vec<Frame>>>,
+    /// `jxlAnimation`.
+    pub jxl_animation: bool,
     /// Set while shuffle mode is on.
     pub randomizer: Option<Randomizer>,
 }
@@ -32,13 +36,14 @@ impl ViewerState {
     pub fn new(limit_mib: u64) -> Self {
         Self {
             model: None,
-            decoder: StaticDecoder::new(),
             limit_bytes: limit_mib * 1024 * 1024,
             original: None,
             edited: None,
             options: ListOptions::default(),
             cache: HashMap::new(),
             loading: HashSet::new(),
+            frames: HashMap::new(),
+            jxl_animation: false,
             randomizer: None,
         }
     }
@@ -62,11 +67,12 @@ impl ViewerState {
             return Err("the directory contains no supported images".to_owned());
         };
         let path = entry.path().to_path_buf();
-        let image = self
-            .decoder
-            .decode(&path, self.limit_bytes)
-            .map_err(|error| error.to_string())?;
+        let loaded = decode_file(&path, self.limit_bytes, self.jxl_animation)?;
+        let image = loaded.image;
         eprintln!("loaded {} ({}x{})", path.display(), image.width(), image.height());
+        if let Some(frames) = loaded.frames {
+            self.frames.insert(path.clone(), Arc::new(frames));
+        }
         let image = Arc::new(image);
         self.cache.insert(path, image.clone());
         self.set_current_image(image.clone());
@@ -106,6 +112,7 @@ impl ViewerState {
             keep.extend(self.neighbors());
         }
         self.cache.retain(|path, _| keep.contains(path));
+        self.frames.retain(|path, _| keep.contains(path));
     }
 
     /// Makes `image` the displayed original for the current file.
@@ -126,6 +133,20 @@ impl Default for ViewerState {
 }
 
 /// Decodes one file on any thread.
-pub fn decode_file(path: &Path, limit_bytes: u64) -> Result<DecodedImage, String> {
-    StaticDecoder::new().decode(path, limit_bytes).map_err(|error| error.to_string())
+/// A decoded file: the image to show first and, for animations, every frame.
+pub struct Loaded {
+    pub image: DecodedImage,
+    pub frames: Option<Vec<Frame>>,
+}
+
+/// Decodes one file on any thread: animated GIF, WebP, APNG and JPEG XL as frames
+/// (`jxl_animation` gates JPEG XL), everything else as a still.
+pub fn decode_file(path: &Path, limit_bytes: u64, jxl_animation: bool) -> Result<Loaded, String> {
+    match decode_animation(path, limit_bytes, jxl_animation).map_err(|e| e.to_string())? {
+        Some(frames) => Ok(Loaded { image: frames[0].image.clone(), frames: Some(frames) }),
+        None => StaticDecoder::new()
+            .decode(path, limit_bytes)
+            .map(|image| Loaded { image, frames: None })
+            .map_err(|error| error.to_string()),
+    }
 }

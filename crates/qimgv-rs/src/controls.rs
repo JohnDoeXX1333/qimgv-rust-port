@@ -52,6 +52,7 @@ pub struct Ui {
     pub cursor_autohiding: bool,
     pub use_preloader: bool,
     pub video: crate::video::VideoWidgets,
+    pub movie: crate::movie::Movie,
     pub transfer: crate::fileops::TransferOverlay,
     pub confirm_trash: bool,
     pub confirm_delete: bool,
@@ -331,8 +332,8 @@ fn run(ui: &Rc<Ui>, action: Action) {
         | Action::VolumeUp
         | Action::VolumeDown
         | Action::ToggleMute => {
-            if !crate::video::action(ui, action) {
-                eprintln!("action {}: no video playing", action.as_str());
+            if !crate::video::action(ui, action) && !crate::movie::action(ui, action) {
+                eprintln!("action {}: no video or animation playing", action.as_str());
             }
         }
         Action::FolderView => crate::toggle_folder_view(ui),

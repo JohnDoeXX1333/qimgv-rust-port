@@ -216,6 +216,32 @@ unfocused), confirmation dialogs (`confirmTrash`/`confirmDelete` were off in the
 Test hook: `QIMGV_RS_APP_ID` changes the application id, so a compositor rule can route
 every test window, dialogs included, to the test workspace.
 
+## Formats and animation (M7)
+
+`qimgv-decode::formats` sniffs file contents first, the extension second:
+
+| Format | Decoder |
+|---|---|
+| JPEG, PNG, GIF, WebP, BMP, TIFF, ICO, TGA, PNM, QOI | `image` 0.25.10 (orientation from EXIF) |
+| JPEG XL | `jxl-oxide` 0.12.6 |
+| AVIF, HEIC, HEIF | `libheif-rs` 3.0.0 on libheif 1.23.6 (applies container rotation and mirroring) |
+| SVG, SVGZ | `resvg` 0.49, rasterized with the longest side at 2048 px or more |
+| Camera RAW | `rawler` 0.8 default develop pipeline |
+
+Animated GIF, WebP, APNG and JPEG XL decode to frames with delays and loop; animated JPEG
+XL is refused unless `jxlAnimation` is set, as upstream does. `pauseVideo`, `frameStep` and
+`frameStepBack` drive animations when no video plays; animated images are not pre-scaled
+and use `smoothAnimatedImages` filtering; edits are refused on them. `memoryAllocationLimit`
+counts every frame.
+
+M7 results (2026-11-08): a generated corpus (`tests/fixtures/formats/gen.sh`) of 11 still
+formats decodes to the expected size and color; GIF, WebP, APNG and JPEG XL animations
+give three red/green/blue frames at 100 ms; malformed HEIF and an oversized SVG return
+errors. Live on the test monitor the GIF cycles colors, frame step pauses on frame 2 and
+steps back to frame 1, and AVIF, HEIC, JXL and SVG files open. Gaps: palette TIFFs are not
+decoded by `image`; animated AVIF shows its first frame; RAW is untested (no sample files
+on this machine); zero-delay frames play at 100 ms.
+
 ## Planned documents
 
 `PLAN.md` and `REVIEW.md` live in the planning checkout, not in this repository.

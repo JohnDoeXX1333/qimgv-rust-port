@@ -10,8 +10,6 @@ use std::path::{Path, PathBuf};
 
 use qimgv_core::{DirectoryEntry, DirectoryError, DirectorySource};
 
-/// Extensions M1 can decode. M4 and M7 extend this list with the remaining formats.
-pub const M1_EXTENSIONS: &[&str] = &["jpg", "jpeg", "jfif", "png"];
 
 /// Listing and ordering settings: `sortingMode`, `sortFolders`, `showHiddenFiles`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -98,17 +96,9 @@ pub fn scan(
     Ok((files.into_iter().map(|s| s.entry).collect(), dirs))
 }
 
-/// True when the file name carries one of the extensions M1 decodes.
+/// True when the file name carries an extension the decoders accept.
 pub fn is_supported_name(name: &str) -> bool {
-    Path::new(name)
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .map(|extension| {
-            M1_EXTENSIONS
-                .iter()
-                .any(|known| known.eq_ignore_ascii_case(extension))
-        })
-        .unwrap_or(false)
+    qimgv_core::is_image_path(Path::new(name))
 }
 
 /// Case-insensitive natural comparison with numeric runs compared by value.

@@ -13,6 +13,10 @@ image.workspace = true
 kamadak-exif.workspace = true
 md-5.workspace = true
 png = "0.18"
+jxl-oxide = "0.12"
+libheif-rs = "3.0"
+resvg = "0.49"
+rawler = "0.8"
 
 [lints]
 workspace = true

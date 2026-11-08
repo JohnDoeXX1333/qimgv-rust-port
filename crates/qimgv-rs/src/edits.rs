@@ -53,6 +53,11 @@ pub fn connect_save_overlay(ui: &Rc<Ui>) {
 
 /// `edit_template` in document view: replace the edited image and show it.
 pub fn apply(ui: &Ui, operation: impl FnOnce(&DecodedImage) -> Option<DecodedImage>) {
+    // edit_template works on static images only.
+    if ui.movie.is_active() {
+        show_message(ui, "Editing animated images is not supported");
+        return;
+    }
     let Some(current) = ui.state.borrow().current_image() else {
         return;
     };

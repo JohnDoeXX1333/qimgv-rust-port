@@ -1,11 +1,12 @@
 //! Static image decode for the qimgv Rust port.
 //!
-//! M1 decodes JPEG and PNG through `image` 0.25, applies the EXIF orientation and enforces
-//! the `memoryAllocationLimit` byte cap before the full raster is allocated. Extended formats
-//! (JXL, AVIF, HEIF, RAW, animation) belong to the same lane in M7.
+//! Raster formats go through `image` 0.25 with EXIF orientation and the
+//! `memoryAllocationLimit` byte cap checked before the full raster is allocated; JPEG XL,
+//! AVIF/HEIF, SVG and RAW go through `formats`.
 
 pub mod edit;
 pub mod exif_info;
+pub mod formats;
 pub mod save;
 pub mod scale;
 pub mod thumbnail;
@@ -35,6 +36,9 @@ impl StaticDecoder {
 
 impl ImageDecoder for StaticDecoder {
     fn decode(&self, path: &Path, max_allocation_bytes: u64) -> Result<DecodedImage, DecodeError> {
+        if let Some(result) = formats::decode_special(path, max_allocation_bytes) {
+            return result;
+        }
         let (format, width, height) = probe(path)?;
         let required = u64::from(width) * u64::from(height) * 4;
         if required > max_allocation_bytes {
@@ -74,12 +78,6 @@ fn probe(path: &Path) -> Result<(ImageFormat, u32, u32), DecodeError> {
         path: path.to_path_buf(),
         format: "unknown".to_owned(),
     })?;
-    if !matches!(format, ImageFormat::Jpeg | ImageFormat::Png) {
-        return Err(DecodeError::UnsupportedFormat {
-            path: path.to_path_buf(),
-            format: format.to_mime_type().to_owned(),
-        });
-    }
     let (width, height) = reader
         .into_dimensions()
         .map_err(|error| map_image_error(path, &error, 0, 0))?;
