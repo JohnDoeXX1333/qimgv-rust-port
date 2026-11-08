@@ -1,0 +1,31 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/qimgv-core",
+    "crates/qimgv-config",
+    "crates/qimgv-decode",
+    "crates/qimgv-dirmodel",
+    "crates/qimgv-video",
+    "crates/qimgv-fileops",
+    "crates/qimgv-rs",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "GPL-3.0-only"
+repository = "https://github.com/JohnDoeXX1333/qimgv-rust-port"
+
+[workspace.dependencies]
+qimgv-core = { path = "crates/qimgv-core" }
+qimgv-decode = { path = "crates/qimgv-decode" }
+qimgv-dirmodel = { path = "crates/qimgv-dirmodel" }
+gtk4 = { version = "0.11.5", features = ["v4_12"] }
+glow = "0.17"
+libloading = "0.8"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+kamadak-exif = "0.6"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

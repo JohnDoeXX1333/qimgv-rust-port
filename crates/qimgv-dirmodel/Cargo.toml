@@ -1,0 +1,14 @@
+[package]
+name = "qimgv-dirmodel"
+description = "Directory scan and index navigation for the qimgv Rust port"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+qimgv-core.workspace = true
+
+[lints]
+workspace = true

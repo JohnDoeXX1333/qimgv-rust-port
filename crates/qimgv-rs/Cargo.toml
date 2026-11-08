@@ -1,0 +1,23 @@
+[package]
+name = "qimgv-rs"
+description = "GTK4 viewer binary for the qimgv Rust port"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "qimgv-rs"
+path = "src/main.rs"
+
+[dependencies]
+qimgv-core.workspace = true
+qimgv-decode.workspace = true
+qimgv-dirmodel.workspace = true
+gtk4.workspace = true
+glow.workspace = true
+libloading.workspace = true
+
+[lints]
+workspace = true

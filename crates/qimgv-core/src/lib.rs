@@ -1,0 +1,212 @@
+//! Shared types and contracts for the qimgv Rust port.
+//!
+//! Lane crates depend on this crate only. It holds the action registry, the raster type that
+//! decode produces and the viewer consumes, and the two traits that separate the binary from
+//! the decode and directory lanes. It must stay free of GTK and of file-system policy.
+
+pub mod action;
+
+pub use action::{Action, UnknownAction};
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+/// A decoded, orientation-corrected image in RGBA8 order, rows top to bottom.
+///
+/// Decode applies the EXIF orientation before handing the raster to the viewer, matching
+/// upstream's `ImageLib::exifRotated` step in `qimgv/sourcecontainers/imagestatic.cpp`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DecodedImage {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+impl DecodedImage {
+    /// Builds an image, checking that the buffer length matches its dimensions.
+    pub fn from_rgba(width: u32, height: u32, rgba: Vec<u8>) -> Option<Self> {
+        let expected = usize::try_from(width)
+            .ok()?
+            .checked_mul(usize::try_from(height).ok()?)?
+            .checked_mul(4)?;
+        (rgba.len() == expected).then_some(Self {
+            width,
+            height,
+            rgba,
+        })
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Tightly packed RGBA8 pixels, `width * height * 4` bytes.
+    pub fn rgba(&self) -> &[u8] {
+        &self.rgba
+    }
+
+    /// Bytes held by the pixel buffer; used for the allocation limit report.
+    pub fn byte_len(&self) -> usize {
+        self.rgba.len()
+    }
+}
+
+impl fmt::Debug for DecodedImage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DecodedImage")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("bytes", &self.rgba.len())
+            .finish()
+    }
+}
+
+/// Decodes a file into an orientation-corrected RGBA8 raster.
+///
+/// Implementations must reject an image whose worst-case RGBA allocation exceeds
+/// `max_allocation_bytes` before allocating the full buffer, matching upstream's
+/// `QImageReader` allocation limit derived from `memoryAllocationLimit`.
+pub trait ImageDecoder {
+    fn decode(&self, path: &Path, max_allocation_bytes: u64) -> Result<DecodedImage, DecodeError>;
+}
+
+/// One file returned by a directory listing.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DirectoryEntry {
+    path: PathBuf,
+    name: String,
+}
+
+impl DirectoryEntry {
+    pub fn new(path: PathBuf, name: String) -> Self {
+        Self { path, name }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+/// Lists the navigable files of a directory in display order.
+pub trait DirectorySource {
+    fn list(&self, directory: &Path) -> Result<Vec<DirectoryEntry>, DirectoryError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecodeError {
+    Io {
+        path: PathBuf,
+        message: String,
+    },
+    UnsupportedFormat {
+        path: PathBuf,
+        format: String,
+    },
+    AllocationLimitExceeded {
+        path: PathBuf,
+        required_bytes: u64,
+        limit_bytes: u64,
+    },
+    Corrupt {
+        path: PathBuf,
+        message: String,
+    },
+}
+
+impl DecodeError {
+    pub fn io(path: &Path, error: &std::io::Error) -> Self {
+        Self::Io {
+            path: path.to_path_buf(),
+            message: error.to_string(),
+        }
+    }
+
+    pub fn corrupt(path: &Path, message: impl Into<String>) -> Self {
+        Self::Corrupt {
+            path: path.to_path_buf(),
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io { path, message } => write!(f, "cannot read {}: {message}", path.display()),
+            Self::UnsupportedFormat { path, format } => {
+                write!(f, "unsupported image format {format} for {}", path.display())
+            }
+            Self::AllocationLimitExceeded {
+                path,
+                required_bytes,
+                limit_bytes,
+            } => write!(
+                f,
+                "{} needs {} MiB, above the {} MiB decode limit",
+                path.display(),
+                required_bytes / (1024 * 1024),
+                limit_bytes / (1024 * 1024)
+            ),
+            Self::Corrupt { path, message } => {
+                write!(f, "cannot decode {}: {message}", path.display())
+            }
+        }
+    }
+}
+
+impl std::error::Error for DecodeError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DirectoryError {
+    Io { path: PathBuf, message: String },
+    NotADirectory { path: PathBuf },
+    Empty { path: PathBuf },
+}
+
+impl fmt::Display for DirectoryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io { path, message } => {
+                write!(f, "cannot list {}: {message}", path.display())
+            }
+            Self::NotADirectory { path } => write!(f, "{} is not a directory", path.display()),
+            Self::Empty { path } => write!(f, "{} contains no supported images", path.display()),
+        }
+    }
+}
+
+impl std::error::Error for DirectoryError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raster_length_must_match_dimensions() {
+        assert!(DecodedImage::from_rgba(2, 1, vec![0; 8]).is_some());
+        assert!(DecodedImage::from_rgba(2, 1, vec![0; 7]).is_none());
+        assert!(DecodedImage::from_rgba(2, 1, vec![0; 9]).is_none());
+        assert!(DecodedImage::from_rgba(0, 0, Vec::new()).is_some());
+    }
+
+    #[test]
+    fn allocation_limit_message_reports_mebibytes() {
+        let error = DecodeError::AllocationLimitExceeded {
+            path: PathBuf::from("/tmp/huge.png"),
+            required_bytes: 3_600 * 1024 * 1024,
+            limit_bytes: 1024 * 1024 * 1024,
+        };
+        assert_eq!(
+            error.to_string(),
+            "/tmp/huge.png needs 3600 MiB, above the 1024 MiB decode limit"
+        );
+    }
+}
