@@ -190,6 +190,32 @@ upright; seek, frame step, volume (47 to 42 to 47 from the saved 47) and switchi
 video and image work; the folder view shows a frame thumbnail for the clip.
 Not ported: the video controls seek bar (a status line shows state and time instead).
 
+## File operations (M6)
+
+`qimgv-fileops` ports `FileOperations`: copy and move with upstream's checks (same
+directory, missing source or destination, unwritable destination, existing file or
+directory) and backup-on-overwrite (`<dest>_<md5>`, restored on failure), timestamps
+kept; rename that never overwrites; permanent removal; Freedesktop trash (`trash` 5.3).
+
+Actions: `copyFile`/`moveFile` open an overlay listing `savedPaths` (1 to 9, 0 browses),
+an existing destination asks before replacing; `moveToTrash` and `removeFile` ask per
+`confirmTrash`/`confirmDelete`; `renameFile` selects the base name; `copyFileClipboard`
+offers the file as `text/uri-list`, GNOME and KDE copy formats and the image;
+`copyPathClipboard`; `pasteFile` opens a pasted file URI or path, or a pasted image;
+`showInDirectory` (Dolphin or Nautilus `--select`, else `xdg-open`); `setWallpaper` uses
+awww, then hyprpaper on Hyprland, Plasma or GNOME otherwise (upstream supports only the
+last two; reversible default from PLAN.md).
+
+M6 results (2026-11-08, scratch config with `savedPaths` in /tmp, external programs
+replaced by logging stand-ins): copy and move to saved paths, trash (to the /tmp trash),
+permanent delete, rename keeping the extension, path and file clipboard contents (checked
+with `wl-paste`), `awww img <file>` and `dolphin --select <file>` invoked. Not verified
+live: paste (Wayland gives clipboard contents only to the focused window; tests run
+unfocused), confirmation dialogs (`confirmTrash`/`confirmDelete` were off in the test).
+
+Test hook: `QIMGV_RS_APP_ID` changes the application id, so a compositor rule can route
+every test window, dialogs included, to the test workspace.
+
 ## Planned documents
 
 `PLAN.md` and `REVIEW.md` live in the planning checkout, not in this repository.

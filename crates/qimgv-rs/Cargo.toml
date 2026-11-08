@@ -17,6 +17,7 @@ qimgv-decode.workspace = true
 qimgv-dirmodel.workspace = true
 qimgv-config.workspace = true
 qimgv-video = { path = "../qimgv-video" }
+qimgv-fileops = { path = "../qimgv-fileops" }
 gtk4.workspace = true
 glow.workspace = true
 libloading.workspace = true

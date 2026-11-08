@@ -144,6 +144,7 @@ pub fn resize_dialog(ui: &Rc<Ui>) {
         .title("Resize")
         .modal(true)
         .transient_for(&ui.window)
+        .application(&ui.window.application().expect("window has an application"))
         .resizable(false)
         .build();
     let grid = gtk::Grid::builder()

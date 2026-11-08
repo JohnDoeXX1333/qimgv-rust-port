@@ -195,6 +195,24 @@ pub fn slideshow_active(ui: &Ui) -> bool {
     ui.slideshow.borrow().is_some()
 }
 
+/// Re-lists the directory right after a file operation (the watcher would follow 250 ms
+/// later) and shows whatever is now current, as `Core::onFileRemoved` does.
+pub fn refresh_now(ui: &Rc<Ui>) {
+    let refreshed = ui.state.borrow_mut().model.as_mut().map(|m| m.refresh());
+    if let Some(Err(error)) = refreshed {
+        crate::show_status(&ui.status, &error.to_string());
+        return;
+    }
+    crate::sync_paths(ui);
+    if ui.state.borrow().current_path().is_some() {
+        crate::load_current(ui);
+    } else {
+        crate::video::stop(ui);
+        crate::show_status(&ui.status, "No images left in this directory.");
+    }
+    crate::info::update(ui);
+}
+
 /// Watches the open directory; external changes re-list it and reload the current file
 /// when it changed or disappeared.
 pub fn watch(ui: &Rc<Ui>) {

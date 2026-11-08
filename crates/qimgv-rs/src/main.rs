@@ -9,6 +9,7 @@ mod canvas;
 mod controls;
 mod crop;
 mod edits;
+mod fileops;
 mod folder;
 mod gl;
 mod info;
@@ -96,6 +97,12 @@ label.video-controls {
     padding: 4px 12px;
     border-radius: 6px;
 }
+box.transfer-overlay {
+    color: #f2f2f2;
+    background-color: rgba(0, 0, 0, 0.8);
+    padding: 12px 18px;
+    border-radius: 8px;
+}
 label.status {
     color: #f2f2f2;
     background-color: rgba(0, 0, 0, 0.72);
@@ -137,9 +144,10 @@ fn main() -> glib::ExitCode {
         Command::View(path) => path,
     };
     prefer_desktop_gl();
-    let app = gtk::Application::builder()
-        .application_id("io.github.qimgv_rs.QimgvRs")
-        .build();
+    // Test hook: GUI tests run under a separate app id so a compositor rule can route only
+    // test windows (dialogs included) to an off-screen workspace.
+    let app_id = std::env::var("QIMGV_RS_APP_ID").unwrap_or_else(|_| "io.github.qimgv_rs.QimgvRs".into());
+    let app = gtk::Application::builder().application_id(app_id).build();
     app.connect_activate(move |app| build_window(app, path.clone(), &config));
     app.run_with_args::<&str>(&[])
 }
@@ -234,6 +242,8 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) 
     overlay.add_overlay(&crop_overlay);
     overlay.add_overlay(&status);
     overlay.add_overlay(&save_overlay);
+    let transfer = fileops::TransferOverlay::new(&config.state.saved_paths);
+    overlay.add_overlay(&transfer.panel);
     let info_widgets = info::InfoWidgets::new();
     info_widgets.add_to(&overlay);
     let paths = gtk::StringList::new(&[]);
@@ -328,6 +338,9 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) 
         cursor_autohiding: settings.cursor_autohiding,
         use_preloader: settings.use_preloader,
         video: video_widgets,
+        transfer,
+        confirm_trash: settings.confirm_trash,
+        confirm_delete: settings.confirm_delete,
         stack,
         paths,
         folder: folder_list,
@@ -445,6 +458,20 @@ fn capture(window: &gtk::ApplicationWindow, canvas: &ImageCanvas, path: &Path) -
     Ok(format!("{pw}x{ph} at scale {scale}"))
 }
 
+
+/// Opens a file or directory as if passed on the command line.
+pub(crate) fn open_path(ui: &Rc<Ui>, path: &Path) {
+    let opened = ui.state.borrow_mut().open(path);
+    match opened {
+        Ok(()) => {
+            ui.thumbs.clear();
+            sync_paths(ui);
+            load_current(ui);
+            navigation::watch(ui);
+        }
+        Err(error) => show_status(&ui.status, &error),
+    }
+}
 
 /// Whether the folder grid is showing.
 pub(crate) fn folder_mode(ui: &Ui) -> bool {

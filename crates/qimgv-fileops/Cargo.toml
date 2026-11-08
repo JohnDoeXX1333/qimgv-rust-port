@@ -1,6 +1,6 @@
 [package]
 name = "qimgv-fileops"
-description = "Lane crate for the qimgv Rust port"
+description = "File operations for the qimgv Rust port"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +8,9 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+md-5.workspace = true
+libc = "0.2"
+trash = "5.3"
 
 [lints]
 workspace = true

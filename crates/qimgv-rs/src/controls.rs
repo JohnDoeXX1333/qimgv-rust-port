@@ -52,6 +52,9 @@ pub struct Ui {
     pub cursor_autohiding: bool,
     pub use_preloader: bool,
     pub video: crate::video::VideoWidgets,
+    pub transfer: crate::fileops::TransferOverlay,
+    pub confirm_trash: bool,
+    pub confirm_delete: bool,
     pub stack: gtk::Stack,
     pub paths: gtk::StringList,
     pub folder: crate::folder::ThumbList,
@@ -78,6 +81,9 @@ pub fn install(ui: &Rc<Ui>) {
     let key_ui = ui.clone();
     keys.connect_key_pressed(move |_, keyval, keycode, state| {
         if crate::crop::handle_key(&key_ui, keyval, state) {
+            return glib::Propagation::Stop;
+        }
+        if crate::fileops::handle_key(&key_ui, keyval) {
             return glib::Propagation::Stop;
         }
         // The folder grid handles its own navigation and activation keys, as upstream's
@@ -307,6 +313,16 @@ fn run(ui: &Rc<Ui>, action: Action) {
         Action::Resize => crate::edits::resize_dialog(ui),
         Action::Crop => crate::crop::toggle(ui),
         Action::ToggleImageInfo => crate::info::toggle_exif(ui),
+        Action::CopyFile => crate::fileops::open_copy(ui),
+        Action::MoveFile => crate::fileops::open_move(ui),
+        Action::MoveToTrash => crate::fileops::remove(ui, true),
+        Action::RemoveFile => crate::fileops::remove(ui, false),
+        Action::RenameFile => crate::fileops::rename_dialog(ui),
+        Action::CopyFileClipboard => crate::fileops::copy_file(ui),
+        Action::CopyPathClipboard => crate::fileops::copy_path(ui),
+        Action::PasteFile => crate::fileops::paste(ui),
+        Action::ShowInDirectory => crate::fileops::show_in_directory(ui),
+        Action::SetWallpaper => crate::fileops::set_wallpaper(ui),
         Action::PauseVideo
         | Action::SeekVideoForward
         | Action::SeekVideoBackward
