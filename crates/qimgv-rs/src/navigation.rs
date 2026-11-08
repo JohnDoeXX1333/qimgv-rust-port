@@ -104,6 +104,8 @@ pub fn directory(ui: &Rc<Ui>, forward: bool, select_last: bool) {
         }
     }
     reset_shuffle(ui);
+    ui.thumbs.clear();
+    crate::sync_paths(ui);
     watch(ui);
     let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     crate::edits::show_message(ui, &name);
@@ -262,6 +264,7 @@ fn on_directory_events(ui: &Rc<Ui>, events: &[notify::Event]) {
             eprintln!("directory refresh failed: {error}");
         }
         eprintln!("directory changed, {} files", ui.state.borrow().model.as_ref().map_or(0, |m| m.len()));
+        crate::sync_paths(ui);
     }
     let now = ui.state.borrow().current_path();
     if now != current || current_touched {

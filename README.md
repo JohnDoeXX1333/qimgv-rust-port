@@ -135,6 +135,39 @@ resize presets and percent mode, the lock zoom and lock view actions.
 Not verified live: drag gestures (pan, right-drag zoom, crop selection), the resize dialog,
 overlay appearance.
 
+## Directory, folder view and thumbnails (M4)
+
+- `qimgv-dirmodel`: `sortingMode` (name, size, time, each descending), `sortFolders`,
+  `showHiddenFiles`, `folderEndAction` (stop, loop, adjacent directory), next/previous
+  directory, `Randomizer` for shuffle; the app adds the slideshow and a `notify` watcher.
+- Async loading on the GIO pool with `usePreloader` (current plus neighbors resident).
+- `qimgv-decode::thumbnail` shares `~/.cache/qimgv/thumbnails` with qimgv (same md5 keys
+  and PNG text chunks; checked against 9 real qimgv thumbnails). `QIMGV_RS_CACHE_DIR`
+  overrides the directory for tests.
+- Folder view (`folderView`, Enter/Backspace) is a GTK `GridView`; the thumbnail panel is
+  a `ListView` strip placed by `panelPosition`, shown per `panelEnabled` and
+  `panelFullscreenOnly`. Models are attached only while a list is shown; thumbnails are
+  requested for cells still mapped 40 ms after mapping.
+
+## M4 acceptance results (2026-11-08)
+
+| Check | Result |
+|---|---|
+| Sort modes, hidden files, loop, sibling dirs, randomizer | 13 dirmodel tests; live run in your size-ascending mode |
+| Preloader resident set | always current plus next and previous (`resident: p2 p3 p4`) |
+| Watcher | external add re-lists, deleting the current file moves on, rewrite reloads once |
+| Thumbnails, 1000 JPEGs, folder view opened | 18 to 20 visible thumbnails requested; cold 48 to 56 ms, warm cache reuse confirmed |
+| Cache format | keys and lastModified match a real qimgv cache; a qimgv-written file reads as a hit |
+| Panel | absent windowed, shown at the top in fullscreen with names and sizes |
+
+Measured limitation: GTK 4.24.1's `GridView` keeps up to about 2,049 cell widgets for a
+10,000 item model (a `ListView` keeps 205), so cells are recycled but the pool is large.
+Not measured: scrolling frame rate with 10,000 items.
+
+GUI tests run on Hyprland workspace 8 placed on a temporary headless monitor (created and
+removed per batch), because windows on hidden workspaces receive no frame callbacks and
+never relayout.
+
 ## Planned documents
 
 `PLAN.md` and `REVIEW.md` live in the planning checkout, not in this repository.

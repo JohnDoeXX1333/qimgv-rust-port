@@ -9,9 +9,11 @@ mod canvas;
 mod controls;
 mod crop;
 mod edits;
+mod folder;
 mod gl;
 mod info;
 mod navigation;
+mod thumbs;
 mod view;
 mod viewer;
 
@@ -81,6 +83,12 @@ label.zoom-indicator {
     background-color: rgba(0, 0, 0, 0.6);
     padding: 4px 10px;
     border-radius: 6px;
+}
+scrolledwindow.thumb-panel {
+    background-color: rgba(0, 0, 0, 0.85);
+}
+box.thumb-cell {
+    padding: 4px;
 }
 label.status {
     color: #f2f2f2;
@@ -231,7 +239,65 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) 
     overlay.add_overlay(&save_overlay);
     let info_widgets = info::InfoWidgets::new();
     info_widgets.add_to(&overlay);
-    window.set_child(Some(&overlay));
+    let paths = gtk::StringList::new(&[]);
+    let cache = settings.thumbnail_cache.then(|| {
+        let dir = std::env::var_os("QIMGV_RS_CACHE_DIR")
+            .map(PathBuf::from)
+            .or_else(|| qimgv_decode::thumbnail::ThumbnailCache::default_dir(settings.cache_dir.as_deref()));
+        dir.map(qimgv_decode::thumbnail::ThumbnailCache::new)
+    }).flatten();
+    if let Some(cache) = &cache {
+        eprintln!("thumbnail cache {}", cache.dir().display());
+    }
+    let thumbs = thumbs::Thumbnails::new(
+        usize::try_from(settings.thumbnailer_threads).unwrap_or(4),
+        cache,
+        u64::try_from(settings.memory_allocation_limit_mib).unwrap_or(1024) * 1024 * 1024,
+    );
+    let folder_list = folder::build(&thumbs, folder::ListStyle {
+        size: settings.folder_view_icon_size,
+        crop: settings.square_thumbnails,
+        show_name: true,
+        grid: true,
+        horizontal: false,
+    });
+    let horizontal_panel = matches!(
+        settings.panel_position,
+        qimgv_config::PanelPosition::Top | qimgv_config::PanelPosition::Bottom
+    );
+    let panel_list = folder::build(&thumbs, folder::ListStyle {
+        size: settings.panel_previews_size,
+        crop: settings.square_thumbnails,
+        show_name: settings.thumb_panel_style == 1,
+        grid: false,
+        horizontal: horizontal_panel,
+    });
+    panel_list.scroller.add_css_class("thumb-panel");
+    let document = gtk::Box::new(
+        if horizontal_panel { gtk::Orientation::Vertical } else { gtk::Orientation::Horizontal },
+        0,
+    );
+    overlay.set_hexpand(true);
+    overlay.set_vexpand(true);
+    let panel_first = matches!(
+        settings.panel_position,
+        qimgv_config::PanelPosition::Top | qimgv_config::PanelPosition::Left
+    );
+    if panel_first {
+        document.append(&panel_list.scroller);
+        document.append(&overlay);
+    } else {
+        document.append(&overlay);
+        document.append(&panel_list.scroller);
+    }
+    let stack = gtk::Stack::new();
+    // A homogeneous stack measures the hidden folder grid, which binds every item.
+    stack.set_hhomogeneous(false);
+    stack.set_vhomogeneous(false);
+    stack.add_named(&document, Some("document"));
+    stack.add_named(&folder_list.scroller, Some("folder"));
+    stack.set_visible_child_name("document");
+    window.set_child(Some(&stack));
 
     let limit_mib = u64::try_from(config.settings.memory_allocation_limit_mib).unwrap_or(1024);
     let ui = Rc::new(Ui {
@@ -262,6 +328,13 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) 
         zoom_indicator_mode: settings.zoom_indicator_mode,
         cursor_autohiding: settings.cursor_autohiding,
         use_preloader: settings.use_preloader,
+        stack,
+        paths,
+        folder: folder_list,
+        panel: panel_list,
+        thumbs,
+        panel_enabled: settings.panel_enabled,
+        panel_fullscreen_only: settings.panel_fullscreen_only,
         folder_end_action: settings.folder_end_action,
         loop_slideshow: settings.loop_slideshow,
         slideshow_interval_ms: settings.slideshow_interval_ms,
@@ -274,11 +347,25 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) 
     });
     edits::connect_save_overlay(&ui);
     crop::connect(&ui);
+    let activate_ui = Rc::downgrade(&ui);
+    ui.folder.connect_activate(move |index| {
+        if let Some(ui) = activate_ui.upgrade() {
+            open_index(&ui, index, true);
+        }
+    });
+    let panel_ui = Rc::downgrade(&ui);
+    ui.panel.connect_activate(move |index| {
+        if let Some(ui) = panel_ui.upgrade() {
+            open_index(&ui, index, false);
+        }
+    });
+    sync_panel(&ui);
     info::install_cursor_autohide(&ui);
     let fullscreen_ui = Rc::downgrade(&ui);
     window.connect_fullscreened_notify(move |_| {
         if let Some(ui) = fullscreen_ui.upgrade() {
             info::sync_info_bar(&ui);
+            sync_panel(&ui);
         }
     });
     eprintln!(
@@ -291,6 +378,7 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) 
         let opened = ui.state.borrow_mut().open(path);
         match opened {
             Ok(()) => {
+                sync_paths(&ui);
                 load_current_sync(&ui);
                 load_current(&ui);
                 navigation::watch(&ui);
@@ -396,6 +484,73 @@ fn format_framebuffer(renderer: &gl::Renderer) -> String {
     format!("framebuffer {width}x{height}")
 }
 
+/// Whether the folder grid is showing.
+pub(crate) fn folder_mode(ui: &Ui) -> bool {
+    ui.stack.visible_child_name().as_deref() == Some("folder")
+}
+
+/// `folderView` action: switch between the image and the folder grid.
+pub(crate) fn toggle_folder_view(ui: &Ui) {
+    if folder_mode(ui) {
+        ui.stack.set_visible_child_name("document");
+        ui.folder.detach();
+        ui.canvas.grab_focus();
+    } else {
+        ui.stack.set_visible_child_name("folder");
+        let index = ui.state.borrow().model.as_ref().and_then(|m| m.index()).map(|i| i as u32);
+        ui.folder.attach(&ui.paths, index);
+        ui.folder.grab_focus();
+    }
+    sync_panel(ui);
+}
+
+/// Thumbnail panel visibility: `panelEnabled`, and with `panelFullscreenOnly` only in
+/// fullscreen; never over the folder grid.
+pub(crate) fn sync_panel(ui: &Ui) {
+    let visible = ui.panel_enabled
+        && (!ui.panel_fullscreen_only || ui.window.is_fullscreen())
+        && !folder_mode(ui);
+    ui.panel.scroller.set_visible(visible);
+    if visible && !ui.panel.is_attached() {
+        let index = ui.state.borrow().model.as_ref().and_then(|m| m.index()).map(|i| i as u32);
+        ui.panel.attach(&ui.paths, index);
+    } else if !visible {
+        ui.panel.detach();
+    }
+}
+
+/// Refills the folder grid and panel from the directory model.
+pub(crate) fn sync_paths(ui: &Ui) {
+    let paths: Vec<PathBuf> = ui
+        .state
+        .borrow()
+        .model
+        .as_ref()
+        .map(|m| m.entries().iter().map(|e| e.path().to_path_buf()).collect())
+        .unwrap_or_default();
+    folder::set_paths(&ui.paths, &paths);
+}
+
+fn open_index(ui: &Rc<Ui>, index: u32, from_folder: bool) {
+    eprintln!("open index {index} (grid selected {})", ui.folder.selection.selected());
+    let selected = ui
+        .state
+        .borrow_mut()
+        .model
+        .as_mut()
+        .is_some_and(|m| m.select_index(index as usize));
+    if !selected {
+        return;
+    }
+    if from_folder {
+        ui.stack.set_visible_child_name("document");
+        ui.folder.detach();
+        ui.canvas.grab_focus();
+        sync_panel(ui);
+    }
+    load_current(ui);
+}
+
 /// Shows the current file synchronously (startup, as upstream's first load).
 pub(crate) fn load_current_sync(ui: &Ui) {
     let result = ui.state.borrow_mut().reload_current();
@@ -490,6 +645,11 @@ fn decode_async(ui: &Rc<Ui>, path: PathBuf, show: bool) {
 }
 
 fn display(ui: &Ui, image: Arc<qimgv_core::DecodedImage>) {
+    if let Some(index) = ui.state.borrow().model.as_ref().and_then(|m| m.index()) {
+        if ui.panel.is_attached() {
+            ui.panel.select(index as u32);
+        }
+    }
     ui.canvas.show_image(image);
     ui.status.set_visible(false);
     ui.save_overlay.set_visible(false);

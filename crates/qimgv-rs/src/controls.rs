@@ -51,6 +51,13 @@ pub struct Ui {
     pub zoom_indicator_mode: i32,
     pub cursor_autohiding: bool,
     pub use_preloader: bool,
+    pub stack: gtk::Stack,
+    pub paths: gtk::StringList,
+    pub folder: crate::folder::ThumbList,
+    pub panel: crate::folder::ThumbList,
+    pub thumbs: Rc<crate::thumbs::Thumbnails>,
+    pub panel_enabled: bool,
+    pub panel_fullscreen_only: bool,
     pub folder_end_action: i32,
     pub loop_slideshow: bool,
     pub slideshow_interval_ms: i32,
@@ -71,6 +78,18 @@ pub fn install(ui: &Rc<Ui>) {
     keys.connect_key_pressed(move |_, keyval, keycode, state| {
         if crate::crop::handle_key(&key_ui, keyval, state) {
             return glib::Propagation::Stop;
+        }
+        // The folder grid handles its own navigation and activation keys, as upstream's
+        // FolderGridView does.
+        if crate::folder_mode(&key_ui)
+            && matches!(
+                keyval,
+                gdk::Key::Up | gdk::Key::Down | gdk::Key::Left | gdk::Key::Right
+                    | gdk::Key::Home | gdk::Key::End | gdk::Key::Page_Up | gdk::Key::Page_Down
+                    | gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::space
+            )
+        {
+            return glib::Propagation::Proceed;
         }
         let token = key_token(keycode, keyval.to_unicode(), modifiers(state));
         propagation(token.is_some_and(|token| dispatch(&key_ui, &token)))
@@ -281,6 +300,7 @@ fn run(ui: &Rc<Ui>, action: Action) {
         Action::Resize => crate::edits::resize_dialog(ui),
         Action::Crop => crate::crop::toggle(ui),
         Action::ToggleImageInfo => crate::info::toggle_exif(ui),
+        Action::FolderView => crate::toggle_folder_view(ui),
         Action::ToggleFullscreenInfoBar => crate::info::toggle_info_bar(ui),
         Action::ReloadImage => crate::reload_current(ui),
         Action::ToggleTransparencyGrid => canvas.toggle_transparency_grid(),
