@@ -50,6 +50,7 @@ pub struct Ui {
     pub window_title_extended_info: bool,
     pub zoom_indicator_mode: i32,
     pub cursor_autohiding: bool,
+    pub use_preloader: bool,
     pub folder_end_action: i32,
     pub loop_slideshow: bool,
     pub slideshow_interval_ms: i32,
@@ -281,7 +282,7 @@ fn run(ui: &Rc<Ui>, action: Action) {
         Action::Crop => crate::crop::toggle(ui),
         Action::ToggleImageInfo => crate::info::toggle_exif(ui),
         Action::ToggleFullscreenInfoBar => crate::info::toggle_info_bar(ui),
-        Action::ReloadImage => crate::load_current(ui),
+        Action::ReloadImage => crate::reload_current(ui),
         Action::ToggleTransparencyGrid => canvas.toggle_transparency_grid(),
         Action::ToggleFullscreen => {
             if ui.window.is_fullscreen() {

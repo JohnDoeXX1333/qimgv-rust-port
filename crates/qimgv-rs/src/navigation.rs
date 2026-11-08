@@ -266,7 +266,7 @@ fn on_directory_events(ui: &Rc<Ui>, events: &[notify::Event]) {
     let now = ui.state.borrow().current_path();
     if now != current || current_touched {
         if now.is_some() {
-            crate::load_current(ui);
+            crate::reload_current(ui);
         } else {
             crate::show_status(&ui.status, "the directory contains no supported images");
         }

@@ -1,5 +1,6 @@
 //! Directory position and decoding for the viewer window.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -18,6 +19,10 @@ pub struct ViewerState {
     pub original: Option<Arc<DecodedImage>>,
     pub edited: Option<Arc<DecodedImage>>,
     pub options: ListOptions,
+    /// Decoded files by path: the current one and, with `usePreloader`, its neighbors.
+    pub cache: HashMap<PathBuf, Arc<DecodedImage>>,
+    /// Files with a decode in flight.
+    pub loading: HashSet<PathBuf>,
     /// Set while shuffle mode is on.
     pub randomizer: Option<Randomizer>,
 }
@@ -32,6 +37,8 @@ impl ViewerState {
             original: None,
             edited: None,
             options: ListOptions::default(),
+            cache: HashMap::new(),
+            loading: HashSet::new(),
             randomizer: None,
         }
     }
@@ -61,14 +68,50 @@ impl ViewerState {
             .map_err(|error| error.to_string())?;
         eprintln!("loaded {} ({}x{})", path.display(), image.width(), image.height());
         let image = Arc::new(image);
-        self.original = Some(image.clone());
-        self.edited = None;
+        self.cache.insert(path, image.clone());
+        self.set_current_image(image.clone());
         Ok(image)
     }
 
     /// The image on screen: the edited one if there is one.
     pub fn current_image(&self) -> Option<Arc<DecodedImage>> {
         self.edited.clone().or_else(|| self.original.clone())
+    }
+
+    pub fn limit_bytes(&self) -> u64 {
+        self.limit_bytes
+    }
+
+    /// `nextOf` / `prevOf` of the current file, without wrapping.
+    pub fn neighbors(&self) -> Vec<PathBuf> {
+        let Some(model) = self.model.as_ref() else {
+            return Vec::new();
+        };
+        let Some(index) = model.index() else {
+            return Vec::new();
+        };
+        let entries = model.entries();
+        [index.checked_add(1), index.checked_sub(1)]
+            .into_iter()
+            .flatten()
+            .filter_map(|i| entries.get(i))
+            .map(|e| e.path().to_path_buf())
+            .collect()
+    }
+
+    /// `unloadExcept(current, keepNeighbors)`.
+    pub fn retain_resident(&mut self, keep_neighbors: bool) {
+        let mut keep: HashSet<PathBuf> = self.current_path().into_iter().collect();
+        if keep_neighbors {
+            keep.extend(self.neighbors());
+        }
+        self.cache.retain(|path, _| keep.contains(path));
+    }
+
+    /// Makes `image` the displayed original for the current file.
+    pub fn set_current_image(&mut self, image: Arc<DecodedImage>) {
+        self.original = Some(image);
+        self.edited = None;
     }
 
     pub fn current_path(&self) -> Option<PathBuf> {
@@ -80,4 +123,9 @@ impl Default for ViewerState {
     fn default() -> Self {
         Self::new(DEFAULT_MEMORY_ALLOCATION_LIMIT_MIB)
     }
+}
+
+/// Decodes one file on any thread.
+pub fn decode_file(path: &Path, limit_bytes: u64) -> Result<DecodedImage, String> {
+    StaticDecoder::new().decode(path, limit_bytes).map_err(|error| error.to_string())
 }

@@ -17,11 +17,13 @@ mod viewer;
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::rc::Rc;
 
 use gtk4 as gtk;
 use gtk::gdk;
 use gtk::gdk::prelude::*;
+use gtk::gio;
 use gtk::glib;
 use gtk::prelude::*;
 
@@ -259,6 +261,7 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) 
         window_title_extended_info: settings.window_title_extended_info,
         zoom_indicator_mode: settings.zoom_indicator_mode,
         cursor_autohiding: settings.cursor_autohiding,
+        use_preloader: settings.use_preloader,
         folder_end_action: settings.folder_end_action,
         loop_slideshow: settings.loop_slideshow,
         slideshow_interval_ms: settings.slideshow_interval_ms,
@@ -288,6 +291,7 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) 
         let opened = ui.state.borrow_mut().open(path);
         match opened {
             Ok(()) => {
+                load_current_sync(&ui);
                 load_current(&ui);
                 navigation::watch(&ui);
             }
@@ -392,18 +396,114 @@ fn format_framebuffer(renderer: &gl::Renderer) -> String {
     format!("framebuffer {width}x{height}")
 }
 
-pub(crate) fn load_current(ui: &Ui) {
+/// Shows the current file synchronously (startup, as upstream's first load).
+pub(crate) fn load_current_sync(ui: &Ui) {
     let result = ui.state.borrow_mut().reload_current();
     match result {
-        Ok(image) => {
-            ui.canvas.show_image(image);
-            ui.status.set_visible(false);
-            ui.save_overlay.set_visible(false);
-            info::update(ui);
-            info::show_zoom(ui);
-        }
+        Ok(image) => display(ui, image),
         Err(error) => show_status(&ui.status, &error),
     }
+}
+
+/// `Core::loadFileIndex(index, async=true, preload=usePreloader)`: show the current file
+/// from the cache or decode it on a worker, preload its neighbors, unload the rest.
+pub(crate) fn load_current(ui: &Rc<Ui>) {
+    let (path, cached) = {
+        let state = ui.state.borrow();
+        let path = state.current_path();
+        let cached = path.as_ref().and_then(|p| state.cache.get(p).cloned());
+        (path, cached)
+    };
+    let Some(path) = path else {
+        return;
+    };
+    match cached {
+        Some(image) => {
+            let shown = ui.state.borrow().original.as_ref().is_some_and(|o| Arc::ptr_eq(o, &image));
+            if !shown {
+                ui.state.borrow_mut().set_current_image(image.clone());
+                display(ui, image);
+            }
+        }
+        None => decode_async(ui, path, true),
+    }
+    if ui.use_preloader {
+        let neighbors = ui.state.borrow().neighbors();
+        for neighbor in neighbors {
+            decode_async(ui, neighbor, false);
+        }
+    }
+    ui.state.borrow_mut().retain_resident(ui.use_preloader);
+    let state = ui.state.borrow();
+    let mut resident: Vec<String> = state
+        .cache
+        .keys()
+        .chain(state.loading.iter())
+        .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .collect();
+    resident.sort();
+    resident.dedup();
+    eprintln!("resident: {}", resident.join(" "));
+}
+
+/// Decodes `path` on the GIO worker pool. `show` displays it if it is still current.
+fn decode_async(ui: &Rc<Ui>, path: PathBuf, show: bool) {
+    let limit = {
+        let mut state = ui.state.borrow_mut();
+        if state.cache.contains_key(&path) || !state.loading.insert(path.clone()) {
+            return;
+        }
+        state.limit_bytes()
+    };
+    let weak = Rc::downgrade(ui);
+    glib::spawn_future_local(async move {
+        let job_path = path.clone();
+        let result = gio::spawn_blocking(move || viewer::decode_file(&job_path, limit)).await;
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        let is_current = {
+            let mut state = ui.state.borrow_mut();
+            state.loading.remove(&path);
+            state.current_path().as_deref() == Some(path.as_path())
+        };
+        match result {
+            Ok(Ok(image)) => {
+                eprintln!("loaded {} ({}x{})", path.display(), image.width(), image.height());
+                let image = Arc::new(image);
+                let keep = {
+                    let state = ui.state.borrow();
+                    is_current || state.neighbors().contains(&path)
+                };
+                if keep {
+                    ui.state.borrow_mut().cache.insert(path.clone(), image.clone());
+                }
+                if is_current {
+                    ui.state.borrow_mut().set_current_image(image.clone());
+                    display(&ui, image);
+                }
+            }
+            Ok(Err(error)) if is_current || show => show_status(&ui.status, &error),
+            _ => {}
+        }
+    });
+}
+
+fn display(ui: &Ui, image: Arc<qimgv_core::DecodedImage>) {
+    ui.canvas.show_image(image);
+    ui.status.set_visible(false);
+    ui.save_overlay.set_visible(false);
+    info::update(ui);
+    info::show_zoom(ui);
+}
+
+/// `reloadImage` and external modification: drop the cached decode and load again.
+pub(crate) fn reload_current(ui: &Rc<Ui>) {
+    let path = ui.state.borrow().current_path();
+    if let Some(path) = path {
+        ui.state.borrow_mut().cache.remove(&path);
+    }
+    load_current(ui);
 }
 
 pub(crate) fn show_status(status: &gtk::Label, message: &str) {
