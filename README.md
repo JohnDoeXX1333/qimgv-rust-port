@@ -242,6 +242,34 @@ steps back to frame 1, and AVIF, HEIC, JXL and SVG files open. Gaps: palette TIF
 decoded by `image`; animated AVIF shows its first frame; RAW is untested (no sample files
 on this machine); zero-delay frames play at 100 ms.
 
+## App UI (M8)
+
+- Theme: `theme.conf` colors drive the stylesheet when `useSystemColorScheme` is off
+  (installed above the user CSS level, as qimgv ignores system colors then).
+- Context menu (`contextMenu`): upstream's entries with the user's shortcut beside each,
+  drawn inside the window; scripts appear as "Open with" entries.
+- `open`: file chooser. `print`: GTK print dialog (printers and PDF), image fitted to the
+  page; `QIMGV_RS_PRINT_TO=<pdf>` exports for tests.
+- `openSettings`: the common `[General]` keys on upstream's pages plus the shortcut list.
+  Saving needs `--write-config` and writes changed keys only, after a backup
+  (`qimgv.conf.bak-qimgv-rs`), atomically, and only if qimgv did not change the file since
+  it was read. Changes apply on the next start.
+- Scripts: `[Scripts]` `@Variant(Script)` blobs decode (checked against a Qt 6.12 written
+  file); `s:<name>` runs the command with `%file%` replaced.
+- The remaining registry actions: `scrollLeft/Right`, `documentView`, `toggleFolderView`,
+  `sortByName/Size/Time`, `goUp`, `toggleScalingFilter`, `lockZoom`, `lockView`.
+
+## Parity status (2026-11-08)
+
+All 69 upstream actions are handled; the dispatcher has no fallback arm, so an unhandled
+action is a compile error. All 54 actions bound in the live `qimgv.conf` are covered.
+
+Known gaps against qimgv: settings apply on restart (qimgv applies most live), volume and
+other state changes are not written back to `savedState.conf`, crop handles and the crop
+panel, resize presets, palette TIFF, animated AVIF, RAW untested, video seek bar, paste
+untested live (needs window focus), Qt's smooth scaler (level 1) approximated, GTK GridView
+keeps up to about 2,000 cells for very large folders.
+
 ## Planned documents
 
 `PLAN.md` and `REVIEW.md` live in the planning checkout, not in this repository.

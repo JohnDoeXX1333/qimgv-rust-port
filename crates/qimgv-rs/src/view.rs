@@ -84,6 +84,14 @@ impl ViewSettings {
     }
 }
 
+/// `ViewLockMode`: keep the zoom (and with `All` the viewport position) across images.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lock {
+    None,
+    Zoom,
+    All,
+}
+
 #[derive(Debug, Clone)]
 pub struct View {
     pub settings: ViewSettings,
@@ -99,6 +107,10 @@ pub struct View {
     anchor: ((f64, f64), (f64, f64)),
     /// Where the pointer is, physical viewport pixels; `None` when outside.
     pub cursor: Option<(f64, f64)>,
+    lock: Lock,
+    locked_scale: f32,
+    /// Viewport center on the image, 0..1 per axis (`savedViewportPos`).
+    saved_pos: (f64, f64),
 }
 
 impl View {
@@ -116,6 +128,9 @@ impl View {
             min_scale: 1.0,
             anchor: ((0.0, 0.0), (0.0, 0.0)),
             cursor: None,
+            lock: Lock::None,
+            locked_scale: 1.0,
+            saved_pos: (0.5, 0.5),
         }
     }
 
@@ -150,7 +165,55 @@ impl View {
         if !self.settings.keep_fit_mode || self.fit == Fit::Free {
             self.fit = self.settings.default_fit;
         }
-        self.apply_fit_mode();
+        if self.lock == Lock::None {
+            self.apply_fit_mode();
+        } else {
+            self.fit = Fit::Free;
+            self.fit_free(self.locked_scale);
+            if self.lock == Lock::All {
+                self.apply_saved_pos();
+            }
+        }
+    }
+
+    pub fn lock(&self) -> Lock {
+        self.lock
+    }
+
+    /// `toggleLockZoom` / `toggleLockView`.
+    pub fn toggle_lock(&mut self, mode: Lock) {
+        if self.image.is_none() {
+            return;
+        }
+        if self.lock == mode {
+            self.lock = Lock::None;
+        } else {
+            self.lock = mode;
+            self.locked_scale = self.scale;
+            self.fit = Fit::Free;
+            self.save_pos();
+        }
+    }
+
+    /// `saveViewportPos`, used with `Lock::All`.
+    pub fn save_pos(&mut self) {
+        let (sw, sh) = self.scaled_size();
+        if sw <= 0.0 || sh <= 0.0 {
+            return;
+        }
+        let (cx, cy) = (self.viewport.0 / 2.0, self.viewport.1 / 2.0);
+        self.saved_pos = (
+            ((cx - self.pos.0) / sw).clamp(0.0, 1.0),
+            ((cy - self.pos.1) / sh).clamp(0.0, 1.0),
+        );
+    }
+
+    fn apply_saved_pos(&mut self) {
+        let (sw, sh) = self.scaled_size();
+        let (cx, cy) = (self.viewport.0 / 2.0, self.viewport.1 / 2.0);
+        self.pos = ((cx - sw * self.saved_pos.0).round(), (cy - sh * self.saved_pos.1).round());
+        self.center_if_necessary();
+        self.snap_to_edges();
     }
 
     pub fn close_image(&mut self) {
@@ -419,6 +482,9 @@ impl View {
         self.pos = (self.pos.0 - dx, self.pos.1 - dy);
         self.center_if_necessary();
         self.snap_to_edges();
+        if self.lock == Lock::All {
+            self.save_pos();
+        }
     }
 
     /// Physical viewport point to image pixel coordinates (unclamped).
@@ -590,6 +656,19 @@ mod tests {
         // Dragging past the image edges clamps to the image.
         assert_eq!(v.image_rect((-50.0, 100.0), (2000.0, 900.0)), Some((0, 0, 4000, 2000)));
         assert_eq!(v.image_rect((10.0, 10.0), (10.0, 10.0)), None);
+    }
+
+    #[test]
+    fn locked_zoom_survives_image_changes() {
+        let mut v = view(settings(), 1000.0, 800.0, 4000, 2000);
+        v.zoom_step(true, false);
+        let locked = v.scale();
+        v.toggle_lock(Lock::Zoom);
+        v.show_image(3000, 3000);
+        assert_eq!((v.scale(), v.fit()), (locked, Fit::Free));
+        v.toggle_lock(Lock::Zoom);
+        v.show_image(4000, 2000);
+        assert_eq!(v.scale(), 0.25);
     }
 
     #[test]

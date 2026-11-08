@@ -361,6 +361,27 @@ fn run(ui: &Rc<Ui>, action: Action) {
         Action::ZoomOut => canvas.with_view(|v| v.zoom_step(false, false)),
         Action::ZoomInCursor => canvas.with_view(|v| v.zoom_step(true, true)),
         Action::ZoomOutCursor => canvas.with_view(|v| v.zoom_step(false, true)),
+        Action::ScrollLeft => canvas.scroll_animated(-SCROLL_DISTANCE * canvas.dpr(), 0.0),
+        Action::ScrollRight => canvas.scroll_animated(SCROLL_DISTANCE * canvas.dpr(), 0.0),
+        Action::DocumentView => {
+            if crate::folder_mode(ui) {
+                crate::toggle_folder_view(ui);
+            }
+        }
+        Action::ToggleFolderView => crate::toggle_folder_view(ui),
+        Action::SortByName => crate::navigation::toggle_sort(ui, 0),
+        Action::SortBySize => crate::navigation::toggle_sort(ui, 2),
+        Action::SortByTime => crate::navigation::toggle_sort(ui, 4),
+        Action::GoUp => crate::navigation::go_up(ui),
+        Action::ToggleScalingFilter => {
+            let level = canvas.toggle_scaling_filter(ui.settings.scaling_filter);
+            crate::edits::show_message(ui, if level == 0 { "Scaling filter: nearest" } else { "Scaling filter: configured" });
+        }
+        Action::LockZoom | Action::LockView => {
+            let mode = if action == Action::LockZoom { crate::view::Lock::Zoom } else { crate::view::Lock::All };
+            canvas.with_view(|v| v.toggle_lock(mode));
+            crate::info::update(ui);
+        }
         Action::ScrollUp => canvas.scroll_animated(0.0, -SCROLL_DISTANCE * canvas.dpr()),
         Action::ScrollDown => canvas.scroll_animated(0.0, SCROLL_DISTANCE * canvas.dpr()),
         Action::RotateLeft => crate::edits::rotate(ui, -90),
@@ -418,10 +439,6 @@ fn run(ui: &Rc<Ui>, action: Action) {
             }
         }
         Action::Exit => ui.window.close(),
-        other => {
-            eprintln!("action {}: not implemented yet", other.as_str());
-            return;
-        }
     }
     crate::crop::redraw(ui);
     crate::info::show_zoom(ui);

@@ -131,6 +131,11 @@ pub fn update(ui: &Ui) {
     if ui.state.borrow().randomizer.is_some() {
         states.push_str(" [shuffle]");
     }
+    match ui.canvas.read_view(crate::view::View::lock) {
+        Some(crate::view::Lock::Zoom) => states.push_str(" [zoom lock]"),
+        Some(crate::view::Lock::All) => states.push_str(" [view lock]"),
+        _ => {}
+    }
     if !ui.info_bar_windowed && !states.is_empty() {
         title.push_str(&format!(" -{states}"));
     }

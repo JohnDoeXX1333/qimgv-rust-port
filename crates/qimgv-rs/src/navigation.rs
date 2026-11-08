@@ -195,6 +195,45 @@ pub fn slideshow_active(ui: &Ui) -> bool {
     ui.slideshow.borrow().is_some()
 }
 
+/// `sortByName` / `sortBySize` / `sortByTime`: pick that order, or reverse it when it is
+/// already active (`Core::sortBy*`), keeping the current file selected.
+pub fn toggle_sort(ui: &Rc<Ui>, ascending: i32) {
+    let path = ui.state.borrow().current_path();
+    {
+        let mut state = ui.state.borrow_mut();
+        let current = state.options.sorting_mode;
+        state.options.sorting_mode = if current == ascending { ascending + 1 } else { ascending };
+    }
+    let reopened = match &path {
+        Some(p) => ui.state.borrow_mut().open(p),
+        None => return,
+    };
+    if let Err(error) = reopened {
+        crate::show_status(&ui.status, &error);
+        return;
+    }
+    crate::sync_paths(ui);
+    let names = ["Name", "Name (descending)", "Size", "Size (descending)", "Date", "Date (descending)"];
+    let mode = ui.state.borrow().options.sorting_mode;
+    crate::edits::show_message(ui, &format!("Sorting: {}", names[mode as usize]));
+}
+
+/// `loadParentDir`: the parent folder in folder view.
+pub fn go_up(ui: &Rc<Ui>) {
+    let parent = ui
+        .state
+        .borrow()
+        .model
+        .as_ref()
+        .and_then(|m| m.directory().parent().map(std::path::Path::to_path_buf));
+    if let Some(parent) = parent {
+        crate::open_path(ui, &parent);
+        if !crate::folder_mode(ui) {
+            crate::toggle_folder_view(ui);
+        }
+    }
+}
+
 /// Re-lists the directory right after a file operation (the watcher would follow 250 ms
 /// later) and shows whatever is now current, as `Core::onFileRemoved` does.
 pub fn refresh_now(ui: &Rc<Ui>) {

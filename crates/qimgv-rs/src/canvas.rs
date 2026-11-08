@@ -250,6 +250,19 @@ impl ImageCanvas {
         self.queue_draw();
     }
 
+    /// `toggleScalingFilter`: switch between `configured` and nearest. Returns the new level.
+    pub fn toggle_scaling_filter(&self, configured: i32) -> i32 {
+        let imp = self.imp();
+        let next = if imp.scaling_filter.get() == configured && configured != 0 { 0 } else { configured };
+        imp.scaling_filter.set(next);
+        *imp.scaled.borrow_mut() = None;
+        imp.pending.set(None);
+        imp.generation.set(imp.generation.get() + 1);
+        self.queue_draw();
+        self.request_scaling();
+        next
+    }
+
     /// `toggleTransparencyGrid`: until restart, as upstream.
     pub fn toggle_transparency_grid(&self) {
         let grid = &self.imp().draw_grid;
