@@ -49,6 +49,32 @@ cargo clippy --all-targets
 The viewer needs a Wayland or X11 session with a GL context. The M1 acceptance run uses the
 session's Hyprland output at scale 1.6 and a `grim` screenshot.
 
+## Rendering decisions (reversible defaults)
+
+- Desktop GL. On NVIDIA EGL, GDK prepares the shared GL context as GLES, after which a
+  `GtkGLArea` cannot create a desktop GL context ("Unable to create a GL context");
+  `GLArea::set_allowed_apis(GL)` alone does not fix it. `main` therefore appends
+  `gl-prefer-gl` to `GDK_DEBUG` before GTK starts (`prefer_desktop_gl`). Remove that call to
+  return to GDK's own choice.
+- Images are drawn as a `GdkTexture` through the widget snapshot, not through `GtkGLArea`.
+  The canvas reads the fractional surface scale (`GdkSurface::scale`), snaps the image origin
+  to the surface pixel grid and draws in physical units, so `fitNormal` is 1:1.
+- `GtkGLArea` is kept only for video (M5). Its framebuffer uses the integer scale (2) and is
+  resampled to 1.6 by GTK; this is a known deviation for the video path.
+
+## M1 acceptance results (2026-11-08, Hyprland 0.56.2, scale 1.6, RTX 4070, GTK 4.24.1)
+
+| Check | Result |
+|---|---|
+| GL probe | `GL_VERSION="4.6.0 NVIDIA 615.71.09"`, bound framebuffer 1, EGL and GLX proc-address loaders resolve |
+| 10x10 patch at `fitNormal`, `grim -o eDP-1` | 100 exact magenta pixels, bbox 10x10, no blended pixels |
+| 24 MP JPEG (6000x4000), release, 3 runs | first frame already contains the image; exec to first frame about 700 ms (decode about 330 ms, configure to first buffer 322 to 344 ms) |
+| Right/Left over 5 fixtures | steps in order; corrupt JPEG shows the decoder error, keeps the previous image, process stays alive |
+| Ctrl+Q, window close | process exits with status 0 |
+
+Known gap: the full-resolution texture upload makes first paint of large images slow. Viewport
+pre-scaling (upstream's scaler) lands in M3.
+
 ## Planned documents
 
 `PLAN.md` and `REVIEW.md` live in the planning checkout, not in this repository.

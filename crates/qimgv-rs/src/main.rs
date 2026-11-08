@@ -55,11 +55,27 @@ fn main() -> glib::ExitCode {
             return glib::ExitCode::FAILURE;
         }
     };
+    prefer_desktop_gl();
     let app = gtk::Application::builder()
         .application_id("io.github.qimgv_rs.QimgvRs")
         .build();
     app.connect_activate(move |app| build_window(app, path.clone()));
     app.run_with_args::<&str>(&[])
+}
+
+/// On NVIDIA EGL, GDK prepares the display's shared GL context as GLES first, after which a
+/// GLArea cannot get a desktop GL context (`GLArea::set_allowed_apis` does not help, and
+/// `gdk_display_prepare_gl` takes no API argument). `GDK_DEBUG=gl-prefer-gl` makes GSK and
+/// the GLArea share desktop GL. Must run before GTK initializes, while the process is still
+/// single-threaded. Reversible default: remove this call to return to GDK's own choice.
+fn prefer_desktop_gl() {
+    const FLAG: &str = "gl-prefer-gl";
+    let value = match std::env::var("GDK_DEBUG") {
+        Ok(existing) if existing.split([',', ':', ' ']).any(|flag| flag == FLAG) => return,
+        Ok(existing) if !existing.is_empty() => format!("{existing},{FLAG}"),
+        _ => FLAG.to_owned(),
+    };
+    std::env::set_var("GDK_DEBUG", value);
 }
 
 fn parse_args() -> Result<Option<PathBuf>, String> {

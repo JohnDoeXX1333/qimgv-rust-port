@@ -50,28 +50,42 @@ mod imp {
             let Some(texture) = self.texture.borrow().clone() else {
                 return;
             };
-            let scale = widget
-                .native()
-                .and_then(|native| native.surface())
+            let Some(native) = widget.native() else {
+                return;
+            };
+            let scale = native
+                .surface()
                 .map(|surface| surface.scale())
                 .filter(|scale| scale.is_finite() && *scale > 0.0)
                 .unwrap_or(1.0);
-            let physical_width = f64::from(widget.width()) * scale;
-            let physical_height = f64::from(widget.height()) * scale;
+            // Physical position of this widget's origin on the surface. At a fractional
+            // scale it is usually not a whole pixel, so the image origin is snapped to the
+            // surface pixel grid rather than to the widget's own coordinates.
+            let (surface_x, surface_y) = native.surface_transform();
+            let origin = widget
+                .compute_point(&native, &graphene::Point::zero())
+                .unwrap_or_else(graphene::Point::zero);
+            let origin_x = (f64::from(origin.x()) + surface_x) * scale;
+            let origin_y = (f64::from(origin.y()) + surface_y) * scale;
             let rect = PhysicalRect::compute(
-                physical_width,
-                physical_height,
+                f64::from(widget.width()) * scale,
+                f64::from(widget.height()) * scale,
                 texture.width() as u32,
                 texture.height() as u32,
                 *self.fit.borrow(),
             );
+            let snapped_x = (origin_x + f64::from(rect.x)).round();
+            let snapped_y = (origin_y + f64::from(rect.y)).round();
             let nearest = rect.width == texture.width() && rect.height == texture.height();
-            let bounds = graphene::Rect::new(
-                (f64::from(rect.x) / scale) as f32,
-                (f64::from(rect.y) / scale) as f32,
-                (f64::from(rect.width) / scale) as f32,
-                (f64::from(rect.height) / scale) as f32,
-            );
+
+            // Draw in physical units: after scale(1/scale) one snapshot unit is one physical
+            // pixel, so a texture node of the image's own size maps 1:1 onto the grid.
+            snapshot.save();
+            snapshot.translate(&graphene::Point::new(
+                ((snapped_x - origin_x) / scale) as f32,
+                ((snapped_y - origin_y) / scale) as f32,
+            ));
+            snapshot.scale((1.0 / scale) as f32, (1.0 / scale) as f32);
             snapshot.append_scaled_texture(
                 &texture,
                 if nearest {
@@ -79,8 +93,9 @@ mod imp {
                 } else {
                     gsk::ScalingFilter::Linear
                 },
-                &bounds,
+                &graphene::Rect::new(0.0, 0.0, rect.width as f32, rect.height as f32),
             );
+            snapshot.restore();
         }
     }
 }
