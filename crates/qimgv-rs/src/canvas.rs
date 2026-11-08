@@ -56,6 +56,8 @@ mod imp {
         pub(super) scaled: RefCell<Option<Scaled>>,
         pub scaling_filter: Cell<i32>,
         pub smooth_upscaling: Cell<bool>,
+        pub draw_grid: Cell<bool>,
+        pub has_alpha: Cell<bool>,
         pub generation: Cell<u64>,
         /// Size of the pre-scale job in flight, if any.
         pub pending: Cell<Option<(u32, u32)>>,
@@ -130,6 +132,9 @@ mod imp {
                 ((snapped_y - origin_y) / scale) as f32,
             ));
             snapshot.scale((1.0 / scale) as f32, (1.0 / scale) as f32);
+            if self.draw_grid.get() && self.has_alpha.get() {
+                append_checkerboard(snapshot, width as f32, height as f32, scale as f32);
+            }
             snapshot.append_scaled_texture(
                 &draw,
                 filter,
@@ -172,7 +177,12 @@ fn surface_scale(widget: &impl IsA<gtk::Widget>) -> f64 {
 }
 
 impl ImageCanvas {
-    pub fn new(settings: ViewSettings, scaling_filter: i32, smooth_upscaling: bool) -> Self {
+    pub fn new(
+        settings: ViewSettings,
+        scaling_filter: i32,
+        smooth_upscaling: bool,
+        draw_grid: bool,
+    ) -> Self {
         let canvas: Self = glib::Object::new();
         canvas.set_hexpand(true);
         canvas.set_vexpand(true);
@@ -181,6 +191,7 @@ impl ImageCanvas {
         *imp.view.borrow_mut() = Some(View::new(settings));
         imp.scaling_filter.set(scaling_filter);
         imp.smooth_upscaling.set(smooth_upscaling);
+        imp.draw_grid.set(draw_grid);
         canvas
     }
 
@@ -207,6 +218,13 @@ impl ImageCanvas {
         result
     }
 
+    /// `toggleTransparencyGrid`: until restart, as upstream.
+    pub fn toggle_transparency_grid(&self) {
+        let grid = &self.imp().draw_grid;
+        grid.set(!grid.get());
+        self.queue_draw();
+    }
+
     /// Reads the view without redrawing.
     pub fn read_view<R>(&self, f: impl FnOnce(&View) -> R) -> Option<R> {
         self.imp().view.borrow().as_ref().map(f)
@@ -231,6 +249,7 @@ impl ImageCanvas {
         let imp = self.imp();
         self.stop_animation();
         *imp.texture.borrow_mut() = Some(texture_from(&image));
+        imp.has_alpha.set(image.rgba().chunks_exact(4).any(|p| p[3] != 255));
         *imp.scaled.borrow_mut() = None;
         imp.pending.set(None);
         imp.generation.set(imp.generation.get() + 1);
@@ -380,6 +399,19 @@ impl ImageCanvas {
             id.remove();
         }
     }
+}
+
+/// `drawBackground` checkerboard under transparent images: 8 logical px squares.
+fn append_checkerboard(snapshot: &gtk::Snapshot, width: f32, height: f32, scale: f32) {
+    let cell = (8.0 * scale).round().max(1.0);
+    let bounds = graphene::Rect::new(0.0, 0.0, width, height);
+    snapshot.push_repeat(&bounds, Some(&graphene::Rect::new(0.0, 0.0, cell * 2.0, cell * 2.0)));
+    let light = gdk::RGBA::new(0.8, 0.8, 0.8, 1.0);
+    let dark = gdk::RGBA::new(0.6, 0.6, 0.6, 1.0);
+    snapshot.append_color(&light, &graphene::Rect::new(0.0, 0.0, cell * 2.0, cell * 2.0));
+    snapshot.append_color(&dark, &graphene::Rect::new(cell, 0.0, cell, cell));
+    snapshot.append_color(&dark, &graphene::Rect::new(0.0, cell, cell, cell));
+    snapshot.pop();
 }
 
 pub fn texture_from(image: &DecodedImage) -> gdk::Texture {

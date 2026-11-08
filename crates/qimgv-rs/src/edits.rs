@@ -63,6 +63,7 @@ pub fn apply(ui: &Ui, operation: impl FnOnce(&DecodedImage) -> Option<DecodedIma
     ui.state.borrow_mut().edited = Some(result.clone());
     ui.canvas.show_image(result);
     ui.save_overlay.set_visible(ui.show_save_overlay);
+    crate::info::update(ui);
 }
 
 pub fn rotate(ui: &Ui, degrees: i32) {
@@ -88,6 +89,7 @@ pub fn discard(ui: &Ui) {
         ui.canvas.show_image(original);
     }
     ui.save_overlay.set_visible(false);
+    crate::info::update(ui);
 }
 
 /// `saveCurrentFileAs`: writes the current (edited or original) image to `dest`, or over
@@ -111,6 +113,7 @@ pub fn save_current(ui: &Ui, dest: Option<PathBuf>) {
                 }
             }
             ui.save_overlay.set_visible(false);
+            crate::info::update(ui);
             show_message(ui, &format!("File saved: {}", path.display()));
         }
         Err(error) => crate::show_status(&ui.status, &format!("Could not save file: {error}")),

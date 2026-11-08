@@ -45,6 +45,11 @@ pub struct Ui {
     pub crop: crate::crop::CropState,
     pub crop_overlay: gtk::DrawingArea,
     pub default_crop_action: i32,
+    pub info: crate::info::InfoWidgets,
+    pub info_bar_fullscreen: Cell<bool>,
+    pub window_title_extended_info: bool,
+    pub zoom_indicator_mode: i32,
+    pub cursor_autohiding: bool,
     pub show_save_overlay: bool,
     pub jpeg_quality: u8,
 }
@@ -261,6 +266,10 @@ fn run(ui: &Rc<Ui>, action: Action) {
         Action::SaveAs => crate::edits::save_as(ui),
         Action::Resize => crate::edits::resize_dialog(ui),
         Action::Crop => crate::crop::toggle(ui),
+        Action::ToggleImageInfo => crate::info::toggle_exif(ui),
+        Action::ToggleFullscreenInfoBar => crate::info::toggle_info_bar(ui),
+        Action::ReloadImage => crate::load_current(ui),
+        Action::ToggleTransparencyGrid => canvas.toggle_transparency_grid(),
         Action::ToggleFullscreen => {
             if ui.window.is_fullscreen() {
                 ui.window.unfullscreen();
@@ -282,6 +291,7 @@ fn run(ui: &Rc<Ui>, action: Action) {
         }
     }
     crate::crop::redraw(ui);
+    crate::info::show_zoom(ui);
     let scale = canvas.view_scale();
     eprintln!("view: fit {:?}, scale {scale:.4}", canvas.fit());
 }

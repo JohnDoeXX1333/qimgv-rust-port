@@ -81,10 +81,6 @@ impl ViewerState {
             model.prev_entry().is_some()
         }
     }
-
-    pub fn current_name(&self) -> Option<&str> {
-        self.model.as_ref()?.current().map(|entry| entry.name())
-    }
 }
 
 impl Default for ViewerState {

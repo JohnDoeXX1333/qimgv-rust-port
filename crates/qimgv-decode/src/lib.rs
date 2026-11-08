@@ -5,6 +5,7 @@
 //! (JXL, AVIF, HEIF, RAW, animation) belong to the same lane in M7.
 
 pub mod edit;
+pub mod exif_info;
 pub mod save;
 pub mod scale;
 

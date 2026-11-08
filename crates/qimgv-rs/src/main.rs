@@ -10,6 +10,7 @@ mod controls;
 mod crop;
 mod edits;
 mod gl;
+mod info;
 mod view;
 mod viewer;
 
@@ -59,6 +60,23 @@ box.save-overlay {
     color: #f2f2f2;
     background-color: rgba(0, 0, 0, 0.72);
     padding: 6px 10px;
+    border-radius: 6px;
+}
+label.infobar {
+    color: #f2f2f2;
+    background-color: rgba(0, 0, 0, 0.6);
+    padding: 4px 12px;
+}
+grid.info-overlay {
+    color: #f2f2f2;
+    background-color: rgba(0, 0, 0, 0.72);
+    padding: 10px 14px;
+    border-radius: 6px;
+}
+label.zoom-indicator {
+    color: #f2f2f2;
+    background-color: rgba(0, 0, 0, 0.6);
+    padding: 4px 10px;
     border-radius: 6px;
 }
 label.status {
@@ -176,6 +194,7 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) 
         ViewSettings::from_settings(settings),
         settings.scaling_filter,
         settings.smooth_upscaling,
+        settings.draw_transparency_grid,
     );
 
     // Empty GL probe: the R1 gate and the M5 video seam. Kept out of the image path because
@@ -207,6 +226,8 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) 
     overlay.add_overlay(&probe);
     overlay.add_overlay(&status);
     overlay.add_overlay(&save_overlay);
+    let info_widgets = info::InfoWidgets::new();
+    info_widgets.add_to(&overlay);
     window.set_child(Some(&overlay));
 
     let limit_mib = u64::try_from(config.settings.memory_allocation_limit_mib).unwrap_or(1024);
@@ -224,11 +245,23 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) 
         crop: crop::CropState::default(),
         crop_overlay,
         default_crop_action: settings.default_crop_action,
+        info: info_widgets,
+        info_bar_fullscreen: std::cell::Cell::new(settings.info_bar_fullscreen),
+        window_title_extended_info: settings.window_title_extended_info,
+        zoom_indicator_mode: settings.zoom_indicator_mode,
+        cursor_autohiding: settings.cursor_autohiding,
         show_save_overlay: settings.show_save_overlay,
         jpeg_quality: u8::try_from(settings.jpeg_save_quality).unwrap_or(95),
     });
     edits::connect_save_overlay(&ui);
     crop::connect(&ui);
+    info::install_cursor_autohide(&ui);
+    let fullscreen_ui = Rc::downgrade(&ui);
+    window.connect_fullscreened_notify(move |_| {
+        if let Some(ui) = fullscreen_ui.upgrade() {
+            info::sync_info_bar(&ui);
+        }
+    });
     eprintln!(
         "config {}: {} shortcuts, memory limit {limit_mib} MiB",
         config.dir.display(),
@@ -314,21 +347,15 @@ fn step_and_refresh(ui: &Ui, forward: bool) {
     load_current(ui);
 }
 
-fn load_current(ui: &Ui) {
+pub(crate) fn load_current(ui: &Ui) {
     let result = ui.state.borrow_mut().reload_current();
     match result {
         Ok(image) => {
             ui.canvas.show_image(image);
             ui.status.set_visible(false);
             ui.save_overlay.set_visible(false);
-            let title = ui
-                .state
-                .borrow()
-                .current_name()
-                .map(|name| format!("{name} - qimgv-rs"));
-            if let Some(title) = title {
-                ui.window.set_title(Some(&title));
-            }
+            info::update(ui);
+            info::show_zoom(ui);
         }
         Err(error) => show_status(&ui.status, &error),
     }
