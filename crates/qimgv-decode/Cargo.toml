@@ -11,6 +11,7 @@ repository.workspace = true
 qimgv-core.workspace = true
 image.workspace = true
 kamadak-exif.workspace = true
+md-5.workspace = true
 
 [lints]
 workspace = true

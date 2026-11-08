@@ -1,6 +1,7 @@
 //! Directory position and decoding for the viewer window.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use qimgv_core::{DecodedImage, ImageDecoder};
 use qimgv_decode::{DEFAULT_MEMORY_ALLOCATION_LIMIT_MIB, StaticDecoder};
@@ -12,6 +13,10 @@ pub struct ViewerState {
     pub model: Option<DirectoryModel>,
     decoder: StaticDecoder,
     limit_bytes: u64,
+    /// The decoded file and, after an edit, the unsaved result (`ImageStatic::image` and
+    /// `imageEdited`).
+    pub original: Option<Arc<DecodedImage>>,
+    pub edited: Option<Arc<DecodedImage>>,
 }
 
 impl ViewerState {
@@ -21,6 +26,8 @@ impl ViewerState {
             model: None,
             decoder: StaticDecoder::new(),
             limit_bytes: limit_mib * 1024 * 1024,
+            original: None,
+            edited: None,
         }
     }
 
@@ -38,22 +45,29 @@ impl ViewerState {
 
     /// Decodes the selected entry. On failure the returned error is shown in the status
     /// label and the canvas keeps the previous image.
-    pub fn reload_current(&mut self) -> Result<DecodedImage, String> {
+    pub fn reload_current(&mut self) -> Result<Arc<DecodedImage>, String> {
         let Some(entry) = self.model.as_ref().and_then(DirectoryModel::current) else {
             return Err("the directory contains no supported images".to_owned());
         };
         let path = entry.path().to_path_buf();
-        self.decoder
+        let image = self
+            .decoder
             .decode(&path, self.limit_bytes)
-            .map_err(|error| error.to_string())
-            .inspect(|image| {
-                eprintln!(
-                    "loaded {} ({}x{})",
-                    path.display(),
-                    image.width(),
-                    image.height()
-                );
-            })
+            .map_err(|error| error.to_string())?;
+        eprintln!("loaded {} ({}x{})", path.display(), image.width(), image.height());
+        let image = Arc::new(image);
+        self.original = Some(image.clone());
+        self.edited = None;
+        Ok(image)
+    }
+
+    /// The image on screen: the edited one if there is one.
+    pub fn current_image(&self) -> Option<Arc<DecodedImage>> {
+        self.edited.clone().or_else(|| self.original.clone())
+    }
+
+    pub fn current_path(&self) -> Option<PathBuf> {
+        Some(self.model.as_ref()?.current()?.path().to_path_buf())
     }
 
     /// Moves the directory index. Returns whether the selection changed.

@@ -7,6 +7,7 @@
 
 mod canvas;
 mod controls;
+mod edits;
 mod gl;
 mod view;
 mod viewer;
@@ -53,6 +54,12 @@ enum Command {
 
 const CSS: &str = r#"
 window { background-color: #1c1c1e; }
+box.save-overlay {
+    color: #f2f2f2;
+    background-color: rgba(0, 0, 0, 0.72);
+    padding: 6px 10px;
+    border-radius: 6px;
+}
 label.status {
     color: #f2f2f2;
     background-color: rgba(0, 0, 0, 0.72);
@@ -190,10 +197,13 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) 
     status.set_wrap(true);
     status.set_visible(false);
 
+    let save_overlay = edits::build_save_overlay();
+
     let overlay = gtk::Overlay::new();
     overlay.set_child(Some(&canvas));
     overlay.add_overlay(&probe);
     overlay.add_overlay(&status);
+    overlay.add_overlay(&save_overlay);
     window.set_child(Some(&overlay));
 
     let limit_mib = u64::try_from(config.settings.memory_allocation_limit_mib).unwrap_or(1024);
@@ -207,7 +217,11 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) 
         trackpad_detection: settings.trackpad_detection,
         mouse_scrolling_speed: f64::from(settings.mouse_scrolling_speed),
         right_button_consumed: std::cell::Cell::new(false),
+        save_overlay,
+        show_save_overlay: settings.show_save_overlay,
+        jpeg_quality: u8::try_from(settings.jpeg_save_quality).unwrap_or(95),
     });
+    edits::connect_save_overlay(&ui);
     eprintln!(
         "config {}: {} shortcuts, memory limit {limit_mib} MiB",
         config.dir.display(),
@@ -299,6 +313,7 @@ fn load_current(ui: &Ui) {
         Ok(image) => {
             ui.canvas.show_image(image);
             ui.status.set_visible(false);
+            ui.save_overlay.set_visible(false);
             let title = ui
                 .state
                 .borrow()
@@ -312,7 +327,7 @@ fn load_current(ui: &Ui) {
     }
 }
 
-fn show_status(status: &gtk::Label, message: &str) {
+pub(crate) fn show_status(status: &gtk::Label, message: &str) {
     eprintln!("{message}");
     status.set_text(message);
     status.set_visible(true);

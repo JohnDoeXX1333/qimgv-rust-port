@@ -41,6 +41,9 @@ pub struct Ui {
     pub mouse_scrolling_speed: f64,
     /// Set when a right-button gesture zoomed, so the release does not open the menu.
     pub right_button_consumed: Cell<bool>,
+    pub save_overlay: gtk::Box,
+    pub show_save_overlay: bool,
+    pub jpeg_quality: u8,
 }
 
 pub fn install(ui: &Rc<Ui>) {
@@ -213,7 +216,7 @@ fn propagation(handled: bool) -> glib::Propagation {
 }
 
 /// Runs the binding for `token`. Returns whether the token was bound.
-fn dispatch(ui: &Ui, token: &str) -> bool {
+fn dispatch(ui: &Rc<Ui>, token: &str) -> bool {
     let Some(binding) = ui.shortcuts.get(token).cloned() else {
         return false;
     };
@@ -225,7 +228,7 @@ fn dispatch(ui: &Ui, token: &str) -> bool {
     true
 }
 
-fn run(ui: &Ui, action: Action) {
+fn run(ui: &Rc<Ui>, action: Action) {
     let canvas = &ui.canvas;
     match action {
         Action::NextImage => crate::step_and_refresh(ui, true),
@@ -241,6 +244,14 @@ fn run(ui: &Ui, action: Action) {
         Action::ZoomOutCursor => canvas.with_view(|v| v.zoom_step(false, true)),
         Action::ScrollUp => canvas.scroll_animated(0.0, -SCROLL_DISTANCE * canvas.dpr()),
         Action::ScrollDown => canvas.scroll_animated(0.0, SCROLL_DISTANCE * canvas.dpr()),
+        Action::RotateLeft => crate::edits::rotate(ui, -90),
+        Action::RotateRight => crate::edits::rotate(ui, 90),
+        Action::FlipH => crate::edits::flip(ui, true),
+        Action::FlipV => crate::edits::flip(ui, false),
+        Action::DiscardEdits => crate::edits::discard(ui),
+        Action::Save => crate::edits::save_current(ui, None),
+        Action::SaveAs => crate::edits::save_as(ui),
+        Action::Resize => crate::edits::resize_dialog(ui),
         Action::ToggleFullscreen => {
             if ui.window.is_fullscreen() {
                 ui.window.unfullscreen();

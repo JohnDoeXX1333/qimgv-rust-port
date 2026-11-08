@@ -4,6 +4,8 @@
 //! the `memoryAllocationLimit` byte cap before the full raster is allocated. Extended formats
 //! (JXL, AVIF, HEIF, RAW, animation) belong to the same lane in M7.
 
+pub mod edit;
+pub mod save;
 pub mod scale;
 
 use std::fs::File;

@@ -222,7 +222,7 @@ impl ImageCanvas {
         self.imp().view.borrow().as_ref().map_or(Fit::Window, View::fit)
     }
 
-    pub fn show_image(&self, image: DecodedImage) {
+    pub fn show_image(&self, image: Arc<DecodedImage>) {
         let imp = self.imp();
         self.stop_animation();
         *imp.texture.borrow_mut() = Some(texture_from(&image));
@@ -230,7 +230,7 @@ impl ImageCanvas {
         imp.pending.set(None);
         imp.generation.set(imp.generation.get() + 1);
         let (w, h) = (image.width(), image.height());
-        *imp.source.borrow_mut() = Some(Arc::new(image));
+        *imp.source.borrow_mut() = Some(image);
         self.sync_viewport();
         self.with_view(|view| view.show_image(w, h));
         // The first pre-scale for a new image runs without the debounce delay.
