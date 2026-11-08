@@ -99,6 +99,42 @@ pre-scaling (upstream's scaler) lands in M3.
 Not verified live: physical keypresses (only synthetic `sendshortcut` input), mouse button and
 wheel tokens (unit-tested; Hyprland has no click injection), the horizontal-wheel sign.
 
+## Viewer (M3)
+
+- Scaling filters (`qimgv-decode::scale`) reproduce `ImageLib::scaled` for `scalingFilter`
+  0 to 4. Goldens come from `tests/fixtures/scale/gen_goldens.py` (cv2 4.13) and
+  `gen_qt_goldens.cpp` (Qt 6.12).
+- The zoom model (`view.rs`) ports `ImageViewerV2`: fit window, width, 1:1 and stretch,
+  `expandImage`/`expandLimit`, unlocked min zoom, zoom steps and fixed levels, anchored
+  zoom, centering, edge snapping, animated scrolling, trackpad and wheel routing.
+- Edits: rotate, flip, crop mode, resize dialog, discard; save writes through upstream's
+  backup protocol (`<path>_<md5(path)>`).
+- Title, fullscreen info bar, EXIF overlay, zoom indicator, transparency grid, cursor
+  autohiding, reload.
+
+Test hook: `QIMGV_RS_CAPTURE=PATH` renders the canvas 2.5 s after start with the window's
+GSK renderer at the fractional surface scale and saves a PNG. It works while the window
+is on a workspace that is not shown.
+
+Not ported yet: crop selection handles, moving the selection, the numeric crop panel,
+resize presets and percent mode, the lock zoom and lock view actions.
+
+## M3 acceptance results (2026-11-08)
+
+| Check | Result |
+|---|---|
+| Filter goldens, 4:1 down, 0.75 down, 2:1 up | levels 0, 2, 3, 4 at least 60 dB PSNR (0 and cubic up exact); level 1 recorded deviation 41.4 dB at 0.75 |
+| Zoom model unit tests (12) | fit, expand, width, stretch, steps, fixed levels, anchored zoom, snapping, min zoom, image rectangles |
+| 24 MP live run | fit window 0.3753, zoom 1.2x and 0.8x steps, fit width 0.4192, toggle fit, expand to 2.0 on a 640x480 image |
+| Pre-scale, 24 MP to 2252x1501, filter 3, two runs | 135 and 142 ms |
+| Rotate, save, flip, discard | saved file rotated to 480x640, backup removed; flip plus discard leaves the file unchanged |
+| Crop mode keys | X, Ctrl+A, Enter crops; Shift+Enter crops and saves; Esc leaves crop mode without exiting |
+| Title format | `[ 1/2 ]  a.jpg  -  6000 x 4000  -  376.2 KiB`, `* ` prefix while edited |
+| 1:1 at scale 1.6 after the view refactor, capture hook, two runs | 100 exact magenta pixels, bbox 10x10 |
+
+Not verified live: drag gestures (pan, right-drag zoom, crop selection), the resize dialog,
+overlay appearance.
+
 ## Planned documents
 
 `PLAN.md` and `REVIEW.md` live in the planning checkout, not in this repository.

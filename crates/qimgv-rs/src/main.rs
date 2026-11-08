@@ -298,7 +298,40 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) 
         }
     });
 
+    if let Some(path) = std::env::var_os("QIMGV_RS_CAPTURE") {
+        let (capture_window, capture_canvas) = (window.clone(), canvas.clone());
+        glib::timeout_add_local_once(std::time::Duration::from_millis(2500), move || {
+            match capture(&capture_window, &capture_canvas, Path::new(&path)) {
+                Ok(size) => eprintln!("captured {size} to {}", Path::new(&path).display()),
+                Err(error) => eprintln!("capture failed: {error}"),
+            }
+        });
+    }
+
     window.present();
+}
+
+/// Test hook (`QIMGV_RS_CAPTURE=PATH`): renders the image canvas with the window's own GSK
+/// renderer at the fractional surface scale, the buffer Hyprland presents 1:1, so pixel
+/// checks work while the window sits on a workspace that is not shown. The canvas is drawn
+/// directly because GTK's cached render node goes stale without frame callbacks.
+fn capture(window: &gtk::ApplicationWindow, canvas: &ImageCanvas, path: &Path) -> Result<String, String> {
+    let scale = window.surface().ok_or("no surface")?.scale();
+    let origin = canvas
+        .compute_point(window, &gtk::graphene::Point::zero())
+        .ok_or("canvas not in window")?;
+    let (w, h) = (f64::from(window.width()), f64::from(window.height()));
+    let snapshot = gtk::Snapshot::new();
+    snapshot.scale(scale as f32, scale as f32);
+    snapshot.translate(&origin);
+    canvas.render_into(&snapshot);
+    let node = snapshot.to_node().ok_or("nothing drawn")?;
+    let renderer = window.renderer().ok_or("no renderer")?;
+    let (pw, ph) = ((w * scale).round() as f32, (h * scale).round() as f32);
+    let viewport = gtk::graphene::Rect::new(0.0, 0.0, pw, ph);
+    let texture = renderer.render_texture(&node, Some(&viewport));
+    texture.save_to_png(path).map_err(|e| e.to_string())?;
+    Ok(format!("{pw}x{ph} at scale {scale}"))
 }
 
 fn install_gl_probe(area: &gtk::GLArea) {

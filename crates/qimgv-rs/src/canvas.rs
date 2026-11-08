@@ -218,6 +218,12 @@ impl ImageCanvas {
         result
     }
 
+    /// Draws the canvas into `snapshot` directly, bypassing GTK's cached render node (which
+    /// stays stale while the compositor sends no frame callbacks). Used by the capture hook.
+    pub fn render_into(&self, snapshot: &gtk::Snapshot) {
+        self.imp().snapshot(snapshot);
+    }
+
     /// `toggleTransparencyGrid`: until restart, as upstream.
     pub fn toggle_transparency_grid(&self) {
         let grid = &self.imp().draw_grid;
