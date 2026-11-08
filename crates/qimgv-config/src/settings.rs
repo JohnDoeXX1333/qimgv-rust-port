@@ -140,6 +140,9 @@ pub struct Config {
     pub theme: Theme,
     /// The `[Controls]` and `[Scripts]` groups are read from here.
     pub settings_ini: IniFile,
+    /// `qimgv.conf` modification time when read; the opt-in writer refuses to save if it
+    /// changed since.
+    pub read_at: Option<std::time::SystemTime>,
 }
 
 impl Config {
@@ -163,6 +166,7 @@ impl Config {
                 Err(error) => Err(error),
             }
         };
+        let read_at = crate::writer::modified(&dir.join("qimgv.conf"));
         let settings_ini = read("qimgv.conf")?;
         let state_ini = read("savedState.conf")?;
         let theme_ini = read("theme.conf")?;
@@ -172,6 +176,7 @@ impl Config {
             state: SavedState::from_ini(&state_ini),
             theme: Theme::from_ini(&theme_ini),
             settings_ini,
+            read_at,
         })
     }
 }

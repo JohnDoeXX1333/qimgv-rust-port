@@ -7,6 +7,7 @@ pub mod ini;
 pub mod input;
 pub mod settings;
 pub mod shortcuts;
+pub mod writer;
 
 pub use ini::IniFile;
 pub use input::{ClickKind, Modifiers};

@@ -16,6 +16,8 @@ mod info;
 mod menu;
 mod movie;
 mod navigation;
+mod print;
+mod settings_ui;
 mod theme;
 mod thumbs;
 mod video;
@@ -46,15 +48,21 @@ const WINDOW_HEIGHT: i32 = 600;
 const USAGE: &str = "\
 qimgv-rs - minimal GTK4 image viewer
 
-Usage: qimgv-rs [--config-dir DIR] [PATH]
+Usage: qimgv-rs [--config-dir DIR] [--write-config] [PATH]
 
 PATH is an image file or a directory. With a directory the first image is opened.
-Shortcuts come from DIR/qimgv.conf (default ~/.config/qimgv), which is only read.
+Shortcuts come from DIR/qimgv.conf (default ~/.config/qimgv), which is only read unless
+--write-config lets the settings window save changed keys (with a backup).
 
 Test interface:
   --list-actions          print every action name and exit
   --test-shortcut TOKEN   print the action bound to TOKEN (e.g. Ctrl+Q) and exit
 ";
+
+thread_local! {
+    /// `--write-config`: the settings window may save into qimgv.conf.
+    static WRITE_CONFIG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 enum Command {
     View(Option<PathBuf>),
@@ -130,6 +138,7 @@ fn prefer_desktop_gl() {
 
 fn parse_args() -> Result<(Command, Option<PathBuf>), String> {
     let mut positional = Vec::new();
+    WRITE_CONFIG.with(|w| w.set(false));
     let mut config_dir = None;
     let mut command = None;
     let mut args = std::env::args().skip(1);
@@ -141,6 +150,7 @@ fn parse_args() -> Result<(Command, Option<PathBuf>), String> {
                 std::process::exit(0);
             }
             "--config-dir" => config_dir = Some(PathBuf::from(value_of("--config-dir")?)),
+            "--write-config" => WRITE_CONFIG.with(|w| w.set(true)),
             "--list-actions" => command = Some(Command::ListActions),
             "--test-shortcut" => command = Some(Command::TestShortcut(value_of("--test-shortcut")?)),
             value if value.starts_with('-') => {
@@ -305,6 +315,10 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) 
         thumbs,
         panel_enabled: settings.panel_enabled,
         panel_fullscreen_only: settings.panel_fullscreen_only,
+        settings: settings.clone(),
+        write_config: WRITE_CONFIG.with(|w| w.get()),
+        config_dir: config.dir.clone(),
+        config_read_at: config.read_at,
         folder_end_action: settings.folder_end_action,
         loop_slideshow: settings.loop_slideshow,
         slideshow_interval_ms: settings.slideshow_interval_ms,
