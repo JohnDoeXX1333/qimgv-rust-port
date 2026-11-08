@@ -87,6 +87,25 @@ pub fn build(ui: &Rc<Ui>) {
             panel.append(&button);
         }
     }
+    // "Open with...": the user's scripts.
+    if !ui.scripts.is_empty() {
+        panel.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        for script in &ui.scripts {
+            let label = gtk::Label::new(Some(&format!("Open with {}", script.name)));
+            label.set_xalign(0.0);
+            let button = gtk::Button::new();
+            button.set_child(Some(&label));
+            button.set_focusable(false);
+            let (weak, name) = (Rc::downgrade(ui), script.name.clone());
+            button.connect_clicked(move |_| {
+                if let Some(ui) = weak.upgrade() {
+                    hide(&ui);
+                    crate::controls::run_script(&ui, &name);
+                }
+            });
+            panel.append(&button);
+        }
+    }
 }
 
 pub fn is_open(ui: &Ui) -> bool {

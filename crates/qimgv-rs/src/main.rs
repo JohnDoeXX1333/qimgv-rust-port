@@ -319,6 +319,7 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) 
         write_config: WRITE_CONFIG.with(|w| w.get()),
         config_dir: config.dir.clone(),
         config_read_at: config.read_at,
+        scripts: qimgv_config::scripts::scripts(&config.settings_ini),
         folder_end_action: settings.folder_end_action,
         loop_slideshow: settings.loop_slideshow,
         slideshow_interval_ms: settings.slideshow_interval_ms,

@@ -5,6 +5,7 @@
 
 pub mod ini;
 pub mod input;
+pub mod scripts;
 pub mod settings;
 pub mod shortcuts;
 pub mod writer;

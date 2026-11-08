@@ -58,6 +58,7 @@ pub struct Ui {
     pub write_config: bool,
     pub config_dir: std::path::PathBuf,
     pub config_read_at: Option<std::time::SystemTime>,
+    pub scripts: Vec<qimgv_config::scripts::Script>,
     pub transfer: crate::fileops::TransferOverlay,
     pub confirm_trash: bool,
     pub confirm_delete: bool,
@@ -298,9 +299,40 @@ fn dispatch(ui: &Rc<Ui>, token: &str) -> bool {
     eprintln!("action {} <- {token}", binding.name());
     match binding {
         Binding::Action(action) => run(ui, action),
-        Binding::Script(name) => eprintln!("script {name}: scripts land in M8"),
+        Binding::Script(name) => run_script(ui, &name),
     }
     true
+}
+
+/// `ScriptManager::runScript`: the command with `%file%` replaced; blocking scripts are
+/// waited for up to 10 s off the main thread, others run detached.
+pub fn run_script(ui: &Ui, name: &str) {
+    let Some(script) = ui.scripts.iter().find(|s| s.name == name).cloned() else {
+        return;
+    };
+    let Some(path) = ui.state.borrow().current_path() else {
+        return;
+    };
+    let args = qimgv_config::scripts::arguments(&script.command, &path.to_string_lossy());
+    let Some((program, rest)) = args.split_first() else {
+        return;
+    };
+    match std::process::Command::new(program).args(rest).spawn() {
+        Ok(mut child) => {
+            eprintln!("script {name}: {}", args.join(" "));
+            std::thread::spawn(move || {
+                if script.blocking {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                    while matches!(child.try_wait(), Ok(None)) && std::time::Instant::now() < deadline {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                } else {
+                    let _ = child.wait();
+                }
+            });
+        }
+        Err(error) => crate::show_status(&ui.status, &format!("Error: unable to run {program}: {error}")),
+    }
 }
 
 /// Runs an action from outside the shortcut path (menus), logged like a shortcut.
