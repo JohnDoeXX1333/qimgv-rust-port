@@ -185,6 +185,17 @@ impl fmt::Display for DirectoryError {
 
 impl std::error::Error for DirectoryError {}
 
+/// Video file extensions upstream plays (`Settings::fillVideoFormats`, `upstream/qimgv/
+/// settings.cpp:279-288`).
+pub const VIDEO_EXTENSIONS: &[&str] =
+    &["webm", "mp4", "m4v", "mpg", "mpeg", "mkv", "wmv", "avi", "mov", "flv"];
+
+pub fn is_video_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| VIDEO_EXTENSIONS.iter().any(|v| v.eq_ignore_ascii_case(e)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

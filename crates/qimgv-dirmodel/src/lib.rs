@@ -20,6 +20,8 @@ pub struct ListOptions {
     pub sorting_mode: i32,
     pub sort_folders: bool,
     pub show_hidden: bool,
+    /// List video files too (`videoPlayback`).
+    pub video: bool,
 }
 
 struct Scanned {
@@ -67,7 +69,9 @@ pub fn scan(
         };
         if meta.is_dir() {
             dirs.push(DirectoryEntry::new(path, name));
-        } else if meta.is_file() && is_supported_name(&name) {
+        } else if meta.is_file()
+            && (is_supported_name(&name) || (options.video && qimgv_core::is_video_path(Path::new(&name))))
+        {
             files.push(Scanned {
                 entry: DirectoryEntry::new(path, name),
                 size: meta.len(),

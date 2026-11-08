@@ -14,6 +14,7 @@ mod gl;
 mod info;
 mod navigation;
 mod thumbs;
+mod video;
 mod view;
 mod viewer;
 
@@ -38,7 +39,6 @@ use viewer::ViewerState;
 
 const WINDOW_WIDTH: i32 = 800;
 const WINDOW_HEIGHT: i32 = 600;
-const GL_PROBE_SIZE: i32 = 8;
 
 const USAGE: &str = "\
 qimgv-rs - minimal GTK4 image viewer
@@ -89,6 +89,12 @@ scrolledwindow.thumb-panel {
 }
 box.thumb-cell {
     padding: 4px;
+}
+label.video-controls {
+    color: #f2f2f2;
+    background-color: rgba(0, 0, 0, 0.6);
+    padding: 4px 12px;
+    border-radius: 6px;
 }
 label.status {
     color: #f2f2f2;
@@ -208,19 +214,6 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) 
         settings.draw_transparency_grid,
     );
 
-    // Empty GL probe: the R1 gate and the M5 video seam. Kept out of the image path because
-    // GLArea framebuffers use the integer surface scale and would resample at 1.6.
-    let probe = gtk::GLArea::new();
-    probe.set_required_version(3, 3);
-    // GDK probes GLES before desktop GL on this session; with the GSK GLES context already
-    // current, GLArea context creation then fails. Ask for desktop GL explicitly.
-    probe.set_allowed_apis(gdk::GLAPI::GL);
-    probe.set_has_depth_buffer(false);
-    probe.set_size_request(GL_PROBE_SIZE, GL_PROBE_SIZE);
-    probe.set_halign(gtk::Align::End);
-    probe.set_valign(gtk::Align::End);
-    probe.set_focusable(false);
-
     let status = gtk::Label::new(None);
     status.add_css_class("status");
     status.set_halign(gtk::Align::Center);
@@ -233,8 +226,12 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) 
 
     let overlay = gtk::Overlay::new();
     overlay.set_child(Some(&canvas));
+    let video_widgets = video::VideoWidgets::new(
+        !settings.play_video_sounds,
+        i64::from(config.state.volume),
+    );
+    video_widgets.add_to(&overlay);
     overlay.add_overlay(&crop_overlay);
-    overlay.add_overlay(&probe);
     overlay.add_overlay(&status);
     overlay.add_overlay(&save_overlay);
     let info_widgets = info::InfoWidgets::new();
@@ -253,6 +250,7 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) 
         usize::try_from(settings.thumbnailer_threads).unwrap_or(4),
         cache,
         u64::try_from(settings.memory_allocation_limit_mib).unwrap_or(1024) * 1024 * 1024,
+        settings.mpv_binary(),
     );
     let folder_list = folder::build(&thumbs, folder::ListStyle {
         size: settings.folder_view_icon_size,
@@ -310,6 +308,7 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) 
                 sorting_mode: settings.sorting_mode,
                 sort_folders: settings.sort_folders,
                 show_hidden: settings.show_hidden_files,
+                video: settings.video_playback,
             };
             state
         })),
@@ -328,6 +327,7 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) 
         zoom_indicator_mode: settings.zoom_indicator_mode,
         cursor_autohiding: settings.cursor_autohiding,
         use_preloader: settings.use_preloader,
+        video: video_widgets,
         stack,
         paths,
         folder: folder_list,
@@ -347,6 +347,7 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) 
     });
     edits::connect_save_overlay(&ui);
     crop::connect(&ui);
+    video::connect(&ui);
     let activate_ui = Rc::downgrade(&ui);
     ui.folder.connect_activate(move |index| {
         if let Some(ui) = activate_ui.upgrade() {
@@ -389,7 +390,6 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) 
         show_status(&status, "No image open. Pass a file or directory path.");
     }
 
-    install_gl_probe(&probe);
     controls::install(&ui);
 
     let focus_canvas = canvas.clone();
@@ -445,44 +445,6 @@ fn capture(window: &gtk::ApplicationWindow, canvas: &ImageCanvas, path: &Path) -
     Ok(format!("{pw}x{ph} at scale {scale}"))
 }
 
-fn install_gl_probe(area: &gtk::GLArea) {
-    let renderer: Rc<RefCell<Option<gl::Renderer>>> = Rc::new(RefCell::new(None));
-    area.connect_realize(|area| {
-        eprintln!("GL probe realized, error={:?}", area.error());
-    });
-    area.connect_render(move |area, _context| {
-        let mut slot = renderer.borrow_mut();
-        if slot.is_none() {
-            match gl::Renderer::new() {
-                Ok(created) => {
-                    eprintln!(
-                        "R1 GLArea: allocated {}x{} logical, {}, {}",
-                        area.width(),
-                        area.height(),
-                        created.diagnostics(),
-                        format_framebuffer(&created)
-                    );
-                    *slot = Some(created);
-                }
-                Err(error) => {
-                    eprintln!("R1 GLArea FAILED: {error}");
-                    return glib::Propagation::Stop;
-                }
-            }
-        }
-        let Some(renderer) = slot.as_mut() else {
-            return glib::Propagation::Stop;
-        };
-        let (width, height) = renderer.framebuffer_size();
-        renderer.draw(width.max(1), height.max(1));
-        glib::Propagation::Stop
-    });
-}
-
-fn format_framebuffer(renderer: &gl::Renderer) -> String {
-    let (width, height) = renderer.framebuffer_size();
-    format!("framebuffer {width}x{height}")
-}
 
 /// Whether the folder grid is showing.
 pub(crate) fn folder_mode(ui: &Ui) -> bool {
@@ -553,6 +515,9 @@ fn open_index(ui: &Rc<Ui>, index: u32, from_folder: bool) {
 
 /// Shows the current file synchronously (startup, as upstream's first load).
 pub(crate) fn load_current_sync(ui: &Ui) {
+    if ui.state.borrow().current_path().is_some_and(|p| qimgv_core::is_video_path(&p)) {
+        return;
+    }
     let result = ui.state.borrow_mut().reload_current();
     match result {
         Ok(image) => display(ui, image),
@@ -572,6 +537,23 @@ pub(crate) fn load_current(ui: &Rc<Ui>) {
     let Some(path) = path else {
         return;
     };
+    if qimgv_core::is_video_path(&path) {
+        {
+            let mut state = ui.state.borrow_mut();
+            state.original = None;
+            state.edited = None;
+        }
+        video::play(ui, &path);
+        info::update(ui);
+        if let Some(index) = ui.state.borrow().model.as_ref().and_then(|m| m.index()) {
+            if ui.panel.is_attached() {
+                ui.panel.select(index as u32);
+            }
+        }
+        preload_neighbors(ui);
+        return;
+    }
+    video::stop(ui);
     match cached {
         Some(image) => {
             let shown = ui.state.borrow().original.as_ref().is_some_and(|o| Arc::ptr_eq(o, &image));
@@ -582,9 +564,15 @@ pub(crate) fn load_current(ui: &Rc<Ui>) {
         }
         None => decode_async(ui, path, true),
     }
+    preload_neighbors(ui);
+}
+
+/// `usePreloader`: decode next and previous (videos excluded), unload the rest, log the
+/// resident set.
+fn preload_neighbors(ui: &Rc<Ui>) {
     if ui.use_preloader {
         let neighbors = ui.state.borrow().neighbors();
-        for neighbor in neighbors {
+        for neighbor in neighbors.into_iter().filter(|p| !qimgv_core::is_video_path(p)) {
             decode_async(ui, neighbor, false);
         }
     }

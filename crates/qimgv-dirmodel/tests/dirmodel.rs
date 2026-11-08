@@ -131,7 +131,7 @@ fn write_sized(dir: &TempDir, name: &str, bytes: usize) {
 }
 
 fn opts(sorting_mode: i32) -> qimgv_dirmodel::ListOptions {
-    qimgv_dirmodel::ListOptions { sorting_mode, sort_folders: true, show_hidden: false }
+    qimgv_dirmodel::ListOptions { sorting_mode, sort_folders: true, show_hidden: false, video: false }
 }
 
 #[test]

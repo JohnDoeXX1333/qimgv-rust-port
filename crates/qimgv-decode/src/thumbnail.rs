@@ -134,13 +134,47 @@ impl ThumbnailCache {
     }
 }
 
-/// `ThumbnailerRunnable::generate` for still images.
+/// `createVideoThumbnail`: one frame at 30% through `mpv --o=<png>`, as upstream does with
+/// `mpvBinary`.
+fn video_frame(mpv: &Path, path: &Path) -> Result<DecodedImage, String> {
+    let out = std::env::temp_dir().join(format!(
+        "qimgv-rs-frame-{}-{}.png",
+        std::process::id(),
+        cache_key(path, 0, false)
+    ));
+    let mut child = std::process::Command::new(mpv)
+        .args(["--start=30%", "--frames=1", "--aid=no", "--sid=no", "--no-config", "--load-scripts=no", "--no-terminal"])
+        .arg(format!("--o={}", out.display()))
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("cannot run {}: {e}", mpv.display()))?;
+    // waitForFinished(8000)
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    while child.try_wait().map_err(|e| e.to_string())?.is_none() {
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let image = image::open(&out).map_err(|e| format!("no video frame: {e}"));
+    let _ = fs::remove_file(&out);
+    let rgba = image?.to_rgba8();
+    DecodedImage::from_rgba(rgba.width(), rgba.height(), rgba.into_raw()).ok_or_else(|| "empty frame".to_owned())
+}
+
+/// `ThumbnailerRunnable::generate`. Videos need the mpv binary (`Settings::mpvBinary`).
 pub fn thumbnail(
     path: &Path,
     size: u32,
     crop: bool,
     cache: Option<&ThumbnailCache>,
     limit_bytes: u64,
+    mpv: Option<&Path>,
 ) -> Result<Thumbnail, String> {
     let key = cache_key(path, size, crop);
     let modified = last_modified_ms(path).ok_or_else(|| format!("cannot stat {}", path.display()))?;
@@ -148,27 +182,35 @@ pub fn thumbnail(
         if text.get("lastModified").map(String::as_str) == Some(modified.to_string().as_str()) {
             let dim = |k: &str| text.get(k).and_then(|v| v.parse().ok()).unwrap_or(0);
             let (ow, oh) = (dim("originalWidth"), dim("originalHeight"));
-            return Ok(Thumbnail { image, original_width: ow, original_height: oh, label: format!("{ow}x{oh}") });
+            let suffix = text.get("label").cloned().unwrap_or_default();
+            return Ok(Thumbnail { image, original_width: ow, original_height: oh, label: format!("{ow}x{oh}{suffix}") });
         }
     }
-    let full = crate::StaticDecoder::new()
-        .decode(path, limit_bytes)
-        .map_err(|e| e.to_string())?;
+    let video = qimgv_core::is_video_path(path);
+    let full = if video {
+        video_frame(mpv.ok_or("video thumbnails need mpv")?, path)?
+    } else {
+        crate::StaticDecoder::new().decode(path, limit_bytes).map_err(|e| e.to_string())?
+    };
+    let suffix = if video { " [v]" } else { "" };
     let (ow, oh) = (full.width(), full.height());
     let image = fit(&full, size, crop);
     if let Some(cache) = cache {
         if ow > size || oh > size {
-            let text = [
+            let mut text = vec![
                 ("originalWidth", ow.to_string()),
                 ("originalHeight", oh.to_string()),
                 ("lastModified", modified.to_string()),
             ];
+            if video {
+                text.push(("label", suffix.to_owned()));
+            }
             if let Err(error) = cache.write(&key, &image, &text) {
                 eprintln!("thumbnail cache write failed for {}: {error}", path.display());
             }
         }
     }
-    Ok(Thumbnail { image, original_width: ow, original_height: oh, label: format!("{ow}x{oh}") })
+    Ok(Thumbnail { image, original_width: ow, original_height: oh, label: format!("{ow}x{oh}{suffix}") })
 }
 
 /// `QSize::scaled(size, size, KeepAspectRatio)` or, with `crop`, `KeepAspectRatioByExpanding`
@@ -216,7 +258,7 @@ mod tests {
         let src = dir.join("big.png");
         png(&src, 400, 200);
         let cache = ThumbnailCache::new(dir.join("thumbnails"));
-        let first = thumbnail(&src, 100, false, Some(&cache), 1 << 30).unwrap();
+        let first = thumbnail(&src, 100, false, Some(&cache), 1 << 30, None).unwrap();
         assert_eq!((first.image.width(), first.image.height()), (100, 50));
         assert_eq!(first.label, "400x200");
         let key = cache_key(&src, 100, false);
@@ -227,7 +269,7 @@ mod tests {
         let mtime = fs::metadata(&src).unwrap().modified().unwrap();
         fs::write(&src, b"not an image").unwrap();
         File::options().write(true).open(&src).unwrap().set_modified(mtime).unwrap();
-        let second = thumbnail(&src, 100, false, Some(&cache), 1 << 30).unwrap();
+        let second = thumbnail(&src, 100, false, Some(&cache), 1 << 30, None).unwrap();
         assert_eq!((second.image.width(), second.label.as_str()), (100, "400x200"));
     }
 
@@ -237,15 +279,15 @@ mod tests {
         let src = dir.join("a.png");
         png(&src, 300, 300);
         let cache = ThumbnailCache::new(dir.join("thumbnails"));
-        thumbnail(&src, 100, false, Some(&cache), 1 << 30).unwrap();
+        thumbnail(&src, 100, false, Some(&cache), 1 << 30, None).unwrap();
         png(&src, 600, 300);
         File::options().write(true).open(&src).unwrap()
             .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_000)).unwrap();
-        let t = thumbnail(&src, 100, false, Some(&cache), 1 << 30).unwrap();
+        let t = thumbnail(&src, 100, false, Some(&cache), 1 << 30, None).unwrap();
         assert_eq!(t.label, "600x300");
         let small = dir.join("s.png");
         png(&small, 50, 40);
-        thumbnail(&small, 100, false, Some(&cache), 1 << 30).unwrap();
+        thumbnail(&small, 100, false, Some(&cache), 1 << 30, None).unwrap();
         assert!(cache.read(&cache_key(&small, 100, false)).is_none());
     }
 
@@ -254,8 +296,22 @@ mod tests {
         let dir = tmp("crop");
         let src = dir.join("wide.png");
         png(&src, 400, 200);
-        let t = thumbnail(&src, 100, true, None, 1 << 30).unwrap();
+        let t = thumbnail(&src, 100, true, None, 1 << 30, None).unwrap();
         assert_eq!((t.image.width(), t.image.height()), (100, 100));
+    }
+
+    #[test]
+    fn video_thumbnail_through_mpv() {
+        let mpv = Path::new("/usr/bin/mpv");
+        if !mpv.exists() {
+            eprintln!("skipped: no /usr/bin/mpv");
+            return;
+        }
+        // 640x480 ffmpeg testsrc clip committed as a fixture.
+        let clip = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/clip.mp4");
+        let t = thumbnail(&clip, 100, false, None, 1 << 30, Some(mpv)).unwrap();
+        assert_eq!(t.label, "640x480 [v]");
+        assert_eq!((t.image.width(), t.image.height()), (100, 75));
     }
 
     #[test]
@@ -291,7 +347,7 @@ mod real_cache {
         let (image, text) = cache.read(&key).expect("readable");
         eprintln!("qimgv thumbnail {}x{}, text {text:?}", image.width(), image.height());
         // A cache hit never decodes the source, so the label proves the hit.
-        let t = thumbnail(Path::new(source), size, false, Some(&cache), 1 << 30).unwrap();
+        let t = thumbnail(Path::new(source), size, false, Some(&cache), 1 << 30, None).unwrap();
         assert_eq!(t.label, format!("{}x{}", text["originalWidth"], text["originalHeight"]));
         assert_eq!((t.image.width(), t.image.height()), (image.width(), image.height()));
     }

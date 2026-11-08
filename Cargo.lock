@@ -594,6 +594,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "libmpv2"
+version = "7.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f5e0af058d13863e58383df4a2b4f5242815afada24506cba24ea049683b9c80"
+dependencies = [
+ "libmpv2-sys",
+]
+
+[[package]]
+name = "libmpv2-sys"
+version = "4.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "edb32cabe7176b7d270b0dca6ff418b75187ae8d3854423e3d06fbff376841e4"
+
+[[package]]
 name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -845,11 +860,17 @@ dependencies = [
  "qimgv-core",
  "qimgv-decode",
  "qimgv-dirmodel",
+ "qimgv-video",
 ]
 
 [[package]]
 name = "qimgv-video"
 version = "0.1.0"
+dependencies = [
+ "libc",
+ "libmpv2",
+ "qimgv-core",
+]
 
 [[package]]
 name = "quote"

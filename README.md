@@ -168,6 +168,28 @@ GUI tests run on Hyprland workspace 8 placed on a temporary headless monitor (cr
 removed per batch), because windows on hidden workspaces receive no frame callbacks and
 never relayout.
 
+## Video (M5)
+
+`qimgv-video` wraps libmpv 2.5 through `libmpv2` 7.0.1's OpenGL render API, with
+upstream's options (`vo=libmpv`, `hwdec=auto`, `loop-file=inf`). The app renders into a
+`GtkGLArea` that covers the canvas while a video is current; the player and render
+context are created on the first render with the GL context current, and the file is
+loaded only after that (mpv opens its video output at load time and does not retry).
+`LC_NUMERIC` is set to `C` before mpv starts, as libmpv requires.
+
+Actions: `pauseVideo`, `seekVideoForward/Backward` (10 s), `frameStep/Back`,
+`volumeUp/Down` (5), `toggleMute`; a single left click toggles pause. Playback starts
+unmuted per `playVideoSounds` at `savedState.conf` `volume`; volume changes last for the
+session only (the config is read-only). Video thumbnails use `mpvBinary --start=30%
+--frames=1`, labelled ` [v]`, as upstream does. Debug switches: `QIMGV_RS_DEBUG_MPV=1`
+(mpv log), `QIMGV_RS_DEBUG_HWDEC=<mode>`.
+
+M5 results (2026-11-08, headless test monitor): NVDEC hardware decoding, 158 frames
+rendered in about 3 s of a 6 s clip, frames change over time and show the test pattern
+upright; seek, frame step, volume (47 to 42 to 47 from the saved 47) and switching between
+video and image work; the folder view shows a frame thumbnail for the clip.
+Not ported: the video controls seek bar (a status line shows state and time instead).
+
 ## Planned documents
 
 `PLAN.md` and `REVIEW.md` live in the planning checkout, not in this repository.

@@ -38,12 +38,13 @@ pub struct Thumbnails {
 }
 
 impl Thumbnails {
-    pub fn new(threads: usize, cache: Option<ThumbnailCache>, limit_bytes: u64) -> Rc<Self> {
+    pub fn new(threads: usize, cache: Option<ThumbnailCache>, limit_bytes: u64, mpv: Option<PathBuf>) -> Rc<Self> {
         let queue = Arc::new((Mutex::new(Queue { pending: Vec::new(), closed: false }), Condvar::new()));
         let (tx, rx) = mpsc::channel();
         let cache = Arc::new(cache);
+        let mpv = Arc::new(mpv);
         for _ in 0..threads.max(1) {
-            let (queue, tx, cache) = (queue.clone(), tx.clone(), cache.clone());
+            let (queue, tx, cache, mpv) = (queue.clone(), tx.clone(), cache.clone(), mpv.clone());
             std::thread::spawn(move || loop {
                 let key = {
                     let (lock, ready) = &*queue;
@@ -56,7 +57,7 @@ impl Thumbnails {
                     }
                     q.pending.pop().expect("non-empty")
                 };
-                let result = thumbnail(&key.0, key.1, key.2, cache.as_ref().as_ref(), limit_bytes);
+                let result = thumbnail(&key.0, key.1, key.2, cache.as_ref().as_ref(), limit_bytes, mpv.as_deref());
                 if tx.send((key, result)).is_err() {
                     return;
                 }

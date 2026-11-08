@@ -8,6 +8,9 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+libmpv2 = "7.0"
+libc = "0.2"
+qimgv-core.workspace = true
 
 [lints]
 workspace = true

@@ -51,6 +51,7 @@ pub struct Ui {
     pub zoom_indicator_mode: i32,
     pub cursor_autohiding: bool,
     pub use_preloader: bool,
+    pub video: crate::video::VideoWidgets,
     pub stack: gtk::Stack,
     pub paths: gtk::StringList,
     pub folder: crate::folder::ThumbList,
@@ -155,6 +156,12 @@ fn install_clicks(ui: &Rc<Ui>) {
     click.connect_pressed(move |gesture, n_press, _, _| {
         if gesture.current_button() == 3 {
             press_ui.right_button_consumed.set(false);
+        }
+        // A single left click on a playing video pauses it and is consumed; double clicks
+        // still reach the shortcut registry (VideoPlayerMpv::mousePressEvent).
+        if gesture.current_button() == 1 && n_press == 1 && press_ui.video.is_active() {
+            crate::video::click(&press_ui);
+            return;
         }
         let kind = if n_press == 2 { ClickKind::DoubleClick } else { ClickKind::Press };
         let token = mouse_token(gesture.current_button(), kind, modifiers(gesture.current_event_state()));
@@ -300,6 +307,18 @@ fn run(ui: &Rc<Ui>, action: Action) {
         Action::Resize => crate::edits::resize_dialog(ui),
         Action::Crop => crate::crop::toggle(ui),
         Action::ToggleImageInfo => crate::info::toggle_exif(ui),
+        Action::PauseVideo
+        | Action::SeekVideoForward
+        | Action::SeekVideoBackward
+        | Action::FrameStep
+        | Action::FrameStepBack
+        | Action::VolumeUp
+        | Action::VolumeDown
+        | Action::ToggleMute => {
+            if !crate::video::action(ui, action) {
+                eprintln!("action {}: no video playing", action.as_str());
+            }
+        }
         Action::FolderView => crate::toggle_folder_view(ui),
         Action::ToggleFullscreenInfoBar => crate::info::toggle_info_bar(ui),
         Action::ReloadImage => crate::reload_current(ui),

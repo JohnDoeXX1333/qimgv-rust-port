@@ -94,6 +94,16 @@ impl ProcLoader {
     }
 }
 
+static LOADER: std::sync::OnceLock<Option<ProcLoader>> = std::sync::OnceLock::new();
+
+/// Process-wide GL entry point lookup for libmpv's render API.
+pub fn proc_address(name: &str) -> *mut std::ffi::c_void {
+    LOADER
+        .get_or_init(|| ProcLoader::new().ok())
+        .as_ref()
+        .map_or(ptr::null_mut(), |loader| loader.proc_address(name).cast_mut())
+}
+
 pub struct Renderer {
     loader: ProcLoader,
     gl: glow::Context,
@@ -126,6 +136,11 @@ impl Renderer {
         }
     }
 
+    /// The framebuffer GTK bound for this GLArea's render signal (not 0).
+    pub fn bound_framebuffer(&self) -> i32 {
+        unsafe { self.gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING) }
+    }
+
     /// The physical framebuffer size GTK gave this GLArea, from the current GL viewport.
     pub fn framebuffer_size(&self) -> (i32, i32) {
         let mut viewport = [0i32; 4];
@@ -134,14 +149,5 @@ impl Renderer {
                 .get_parameter_i32_slice(glow::VIEWPORT, &mut viewport);
         }
         (viewport[2], viewport[3])
-    }
-
-    pub fn draw(&self, framebuffer_width: i32, framebuffer_height: i32) {
-        unsafe {
-            self.gl
-                .viewport(0, 0, framebuffer_width.max(1), framebuffer_height.max(1));
-            self.gl.clear_color(0.09, 0.09, 0.10, 1.0);
-            self.gl.clear(glow::COLOR_BUFFER_BIT);
-        }
     }
 }
