@@ -1,7 +1,9 @@
 //! GTK event glue: turns key, wheel and mouse events into upstream shortcut tokens, looks
-//! them up in the user's shortcut registry and runs the bound action.
+//! them up in the user's shortcut registry and runs the bound action. Viewer-local mouse
+//! behavior (pan, right-drag zoom, trackpad scrolling) follows `ImageViewerV2`'s mouse and
+//! wheel handlers (`upstream/qimgv/gui/viewers/imageviewerv2.cpp:512-691`).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gtk4 as gtk;
@@ -14,7 +16,17 @@ use qimgv_config::{Binding, ClickKind, Modifiers, Shortcuts};
 use qimgv_core::Action;
 
 use crate::canvas::ImageCanvas;
-use crate::viewer::{FitMode, ViewerState};
+use crate::view::Fit;
+use crate::viewer::ViewerState;
+
+/// `DEFAULT_SCROLL_DISTANCE`, logical pixels.
+const SCROLL_DISTANCE: f64 = 240.0;
+/// `TRACKPAD_SCROLL_MULTIPLIER`.
+const TRACKPAD_MULTIPLIER: f64 = 0.7;
+/// `WHEEL_SCROLL_MULTIPLIER` times one 120-unit wheel notch.
+const WHEEL_NOTCH_DISTANCE: f64 = 2.0 * 120.0;
+/// `zoomThreshold` is `dpr * 4` physical pixels, compared against logical distance / dpr.
+const RIGHT_DRAG_THRESHOLD: f64 = 4.0;
 
 /// The widgets and state an action can touch.
 pub struct Ui {
@@ -23,6 +35,12 @@ pub struct Ui {
     pub status: gtk::Label,
     pub state: Rc<RefCell<ViewerState>>,
     pub shortcuts: Shortcuts,
+    /// `imageScrolling`: 0 none, 1 trackpad, 2 trackpad and wheel.
+    pub image_scrolling: i32,
+    pub trackpad_detection: bool,
+    pub mouse_scrolling_speed: f64,
+    /// Set when a right-button gesture zoomed, so the release does not open the menu.
+    pub right_button_consumed: Cell<bool>,
 }
 
 pub fn install(ui: &Rc<Ui>) {
@@ -37,19 +55,64 @@ pub fn install(ui: &Rc<Ui>) {
     });
     ui.window.add_controller(keys);
 
+    install_scroll(ui);
+    install_clicks(ui);
+    install_canvas_pointer(ui);
+}
+
+fn install_scroll(ui: &Rc<Ui>) {
     let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
     let scroll_ui = ui.clone();
     scroll.connect_scroll(move |controller, dx, dy| {
         let state = controller.current_event_state();
-        let token = wheel_token(dx, dy, modifiers(state));
-        propagation(token.is_some_and(|token| dispatch(&scroll_ui, &token)))
+        let ui = &scroll_ui;
+        let canvas = &ui.canvas;
+        // Wheel with the right button held zooms at the cursor.
+        if state.contains(gdk::ModifierType::BUTTON3_MASK) {
+            ui.right_button_consumed.set(true);
+            if dy != 0.0 {
+                canvas.with_view(|view| view.zoom_step(dy < 0.0, true));
+            }
+            return glib::Propagation::Stop;
+        }
+        let mods = modifiers(state);
+        if mods == Modifiers::NONE {
+            let trackpad = ui.trackpad_detection && controller.unit() == gdk::ScrollUnit::Surface;
+            if trackpad {
+                if ui.image_scrolling != 0 {
+                    let k = TRACKPAD_MULTIPLIER * canvas.dpr();
+                    canvas.stop_animation();
+                    canvas.with_view(|view| view.scroll_by(dx * k, dy * k));
+                }
+                return glib::Propagation::Stop;
+            }
+            if ui.image_scrolling == 2 && dy != 0.0 {
+                let down = dy > 0.0;
+                let scrollable = ui.canvas.with_view(|view| view.can_scroll_vertically(down));
+                if scrollable {
+                    let distance = dy.signum()
+                        * WHEEL_NOTCH_DISTANCE
+                        * ui.mouse_scrolling_speed
+                        * canvas.dpr();
+                    canvas.scroll_animated(0.0, distance);
+                    return glib::Propagation::Stop;
+                }
+            }
+        }
+        let token = wheel_token(dx, dy, mods);
+        propagation(token.is_some_and(|token| dispatch(ui, &token)))
     });
     ui.window.add_controller(scroll);
+}
 
+fn install_clicks(ui: &Rc<Ui>) {
     let click = gtk::GestureClick::new();
     click.set_button(0);
     let press_ui = ui.clone();
     click.connect_pressed(move |gesture, n_press, _, _| {
+        if gesture.current_button() == 3 {
+            press_ui.right_button_consumed.set(false);
+        }
         let kind = if n_press == 2 { ClickKind::DoubleClick } else { ClickKind::Press };
         let token = mouse_token(gesture.current_button(), kind, modifiers(gesture.current_event_state()));
         if token.is_some_and(|token| dispatch(&press_ui, &token)) {
@@ -58,16 +121,77 @@ pub fn install(ui: &Rc<Ui>) {
     });
     let release_ui = ui.clone();
     click.connect_released(move |gesture, _, _, _| {
-        let token = mouse_token(
-            gesture.current_button(),
-            ClickKind::Release,
-            modifiers(gesture.current_event_state()),
-        );
+        let button = gesture.current_button();
+        if button == 3 && release_ui.right_button_consumed.replace(false) {
+            return;
+        }
+        let token = mouse_token(button, ClickKind::Release, modifiers(gesture.current_event_state()));
         if let Some(token) = token {
             dispatch(&release_ui, &token);
         }
     });
     ui.window.add_controller(click);
+}
+
+/// Pointer tracking, left-drag pan and right-drag zoom on the canvas.
+fn install_canvas_pointer(ui: &Rc<Ui>) {
+    let canvas = &ui.canvas;
+
+    let motion = gtk::EventControllerMotion::new();
+    let motion_canvas = canvas.clone();
+    motion.connect_motion(move |_, x, y| {
+        let dpr = motion_canvas.dpr();
+        // Plain field write: no redraw needed.
+        motion_canvas.set_cursor_position(Some((x * dpr, y * dpr)));
+    });
+    let leave_canvas = canvas.clone();
+    motion.connect_leave(move |_| leave_canvas.set_cursor_position(None));
+    canvas.add_controller(motion);
+
+    // Left button: pan when the image does not fit (`mousePan`).
+    let pan = gtk::GestureDrag::new();
+    pan.set_button(1);
+    let last = Rc::new(Cell::new((0.0, 0.0)));
+    let pan_begin = last.clone();
+    pan.connect_drag_begin(move |_, _, _| pan_begin.set((0.0, 0.0)));
+    let pan_canvas = canvas.clone();
+    pan.connect_drag_update(move |_, ox, oy| {
+        let (lx, ly) = last.get();
+        last.set((ox, oy));
+        if pan_canvas.with_view(|view| view.scaled_image_fits()) {
+            return;
+        }
+        let dpr = pan_canvas.dpr();
+        pan_canvas.stop_animation();
+        pan_canvas.with_view(|view| view.scroll_by(-(ox - lx) * dpr, -(oy - ly) * dpr));
+    });
+    canvas.add_controller(pan);
+
+    // Right button: vertical drag zooms around the press point (`mouseMoveZoom`).
+    let zoom = gtk::GestureDrag::new();
+    zoom.set_button(3);
+    let zoom_last = Rc::new(Cell::new(0.0));
+    let zooming = Rc::new(Cell::new(false));
+    let (begin_last, begin_zooming, begin_canvas) = (zoom_last.clone(), zooming.clone(), canvas.clone());
+    zoom.connect_drag_begin(move |_, x, y| {
+        begin_last.set(0.0);
+        begin_zooming.set(false);
+        let dpr = begin_canvas.dpr();
+        begin_canvas.with_view(|view| view.set_zoom_anchor((x * dpr, y * dpr)));
+    });
+    let (zoom_canvas, zoom_ui) = (canvas.clone(), ui.clone());
+    zoom.connect_drag_update(move |_, _, oy| {
+        if !zooming.get() && oy.abs() <= RIGHT_DRAG_THRESHOLD {
+            return;
+        }
+        zooming.set(true);
+        zoom_ui.right_button_consumed.set(true);
+        let moved_up = zoom_last.get() - oy;
+        zoom_last.set(oy);
+        let dpr = zoom_canvas.dpr();
+        zoom_canvas.with_view(|view| view.drag_zoom(moved_up, dpr));
+    });
+    canvas.add_controller(zoom);
 }
 
 /// Keeps only Ctrl, Alt and Shift; NumLock, CapsLock and Super bits would break upstream's
@@ -102,18 +226,21 @@ fn dispatch(ui: &Ui, token: &str) -> bool {
 }
 
 fn run(ui: &Ui, action: Action) {
+    let canvas = &ui.canvas;
     match action {
         Action::NextImage => crate::step_and_refresh(ui, true),
         Action::PrevImage => crate::step_and_refresh(ui, false),
-        Action::FitWindow => crate::set_fit(&ui.canvas, FitMode::Fit),
-        Action::FitNormal => crate::set_fit(&ui.canvas, FitMode::Normal),
-        Action::ToggleFitMode => {
-            let next = match ui.canvas.fit_mode() {
-                FitMode::Fit => FitMode::Normal,
-                FitMode::Normal => FitMode::Fit,
-            };
-            crate::set_fit(&ui.canvas, next);
-        }
+        Action::FitWindow => canvas.with_view(|v| v.set_fit_mode(Fit::Window)),
+        Action::FitWidth => canvas.with_view(|v| v.set_fit_mode(Fit::Width)),
+        Action::FitNormal => canvas.with_view(|v| v.set_fit_mode(Fit::Original)),
+        Action::FitWindowStretch => canvas.with_view(|v| v.set_fit_mode(Fit::WindowStretch)),
+        Action::ToggleFitMode => canvas.with_view(|v| v.toggle_fit_mode()),
+        Action::ZoomIn => canvas.with_view(|v| v.zoom_step(true, false)),
+        Action::ZoomOut => canvas.with_view(|v| v.zoom_step(false, false)),
+        Action::ZoomInCursor => canvas.with_view(|v| v.zoom_step(true, true)),
+        Action::ZoomOutCursor => canvas.with_view(|v| v.zoom_step(false, true)),
+        Action::ScrollUp => canvas.scroll_animated(0.0, -SCROLL_DISTANCE * canvas.dpr()),
+        Action::ScrollDown => canvas.scroll_animated(0.0, SCROLL_DISTANCE * canvas.dpr()),
         Action::ToggleFullscreen => {
             if ui.window.is_fullscreen() {
                 ui.window.unfullscreen();
@@ -129,6 +256,11 @@ fn run(ui: &Ui, action: Action) {
             }
         }
         Action::Exit => ui.window.close(),
-        other => eprintln!("action {}: not implemented yet", other.as_str()),
+        other => {
+            eprintln!("action {}: not implemented yet", other.as_str());
+            return;
+        }
     }
+    let scale = canvas.view_scale();
+    eprintln!("view: fit {:?}, scale {scale:.4}", canvas.fit());
 }

@@ -66,18 +66,18 @@ pub fn resize(image: &DecodedImage, width: u32, height: u32, kernel: Kernel) -> 
     } else {
         kernel
     };
-    let xw = taps(sw, dw, kernel);
-    let yw = taps(sh, dh, kernel);
+    let xw = Taps::new(taps(sw, dw, kernel));
+    let yw = Taps::new(taps(sh, dh, kernel));
     let src = image.rgba();
 
-    // Horizontal pass into f32 rows, then vertical pass with rounding to u8.
+    // Horizontal pass into f32 rows, then vertical pass with rounding to u8. Both passes
+    // split rows across threads; each output row depends only on the input.
     let mut rows = vec![0f32; sh * dw * 4];
-    for y in 0..sh {
+    for_rows(&mut rows, dw * 4, |y, out| {
         let line = &src[y * sw * 4..(y + 1) * sw * 4];
-        let out = &mut rows[y * dw * 4..(y + 1) * dw * 4];
-        for (x, weights) in xw.iter().enumerate() {
+        for x in 0..dw {
             let mut acc = [0f32; 4];
-            for &(sx, w) in weights {
+            for (sx, w) in xw.get(x) {
                 let p = &line[sx * 4..sx * 4 + 4];
                 for c in 0..4 {
                     acc[c] += f32::from(p[c]) * w;
@@ -85,19 +85,71 @@ pub fn resize(image: &DecodedImage, width: u32, height: u32, kernel: Kernel) -> 
             }
             out[x * 4..x * 4 + 4].copy_from_slice(&acc);
         }
-    }
+    });
     let mut dst = vec![0u8; dw * dh * 4];
-    for (y, weights) in yw.iter().enumerate() {
-        let out = &mut dst[y * dw * 4..(y + 1) * dw * 4];
-        for (i, value) in out.iter_mut().enumerate() {
-            let mut acc = 0f32;
-            for &(sy, w) in weights {
-                acc += rows[sy * dw * 4 + i] * w;
+    for_rows(&mut dst, dw * 4, |y, out| {
+        let mut acc = vec![0f32; dw * 4];
+        for (sy, w) in yw.get(y) {
+            let row = &rows[sy * dw * 4..(sy + 1) * dw * 4];
+            for (a, v) in acc.iter_mut().zip(row) {
+                *a += v * w;
             }
-            *value = saturate(acc);
         }
-    }
+        for (o, a) in out.iter_mut().zip(&acc) {
+            *o = saturate(*a);
+        }
+    });
     DecodedImage::from_rgba(dw as u32, dh as u32, dst).expect("buffer size matches")
+}
+
+/// Flattened tap lists: per destination index a range into `index` and `weight`.
+struct Taps {
+    ranges: Vec<(usize, usize)>,
+    index: Vec<usize>,
+    weight: Vec<f32>,
+}
+
+impl Taps {
+    fn new(lists: Vec<Vec<(usize, f32)>>) -> Self {
+        let mut taps = Self { ranges: Vec::with_capacity(lists.len()), index: Vec::new(), weight: Vec::new() };
+        for list in lists {
+            let start = taps.index.len();
+            for (i, w) in list {
+                taps.index.push(i);
+                taps.weight.push(w);
+            }
+            taps.ranges.push((start, taps.index.len()));
+        }
+        taps
+    }
+
+    fn get(&self, d: usize) -> impl Iterator<Item = (usize, f32)> + '_ {
+        let (a, b) = self.ranges[d];
+        self.index[a..b].iter().copied().zip(self.weight[a..b].iter().copied())
+    }
+}
+
+/// Runs `f(row_index, row)` for every `row_len`-sized row of `data`, split across threads.
+fn for_rows<T: Send>(data: &mut [T], row_len: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+    let rows = data.len() / row_len.max(1);
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(rows.max(1));
+    if threads <= 1 {
+        for (y, row) in data.chunks_mut(row_len).enumerate() {
+            f(y, row);
+        }
+        return;
+    }
+    let per_thread = rows.div_ceil(threads);
+    std::thread::scope(|scope| {
+        for (chunk_index, chunk) in data.chunks_mut(per_thread * row_len).enumerate() {
+            let f = &f;
+            scope.spawn(move || {
+                for (i, row) in chunk.chunks_mut(row_len).enumerate() {
+                    f(chunk_index * per_thread + i, row);
+                }
+            });
+        }
+    });
 }
 
 /// Per destination index, the contributing source indices and weights.
@@ -171,48 +223,58 @@ fn area_taps(src: usize, scale: f64, d: usize) -> Vec<(usize, f32)> {
 fn unsharp(image: &DecodedImage) -> DecodedImage {
     let (w, h) = (image.width() as usize, image.height() as usize);
     let kernel = gaussian_kernel(2.0);
-    let radius = kernel.len() / 2;
+    let radius = kernel.len() as isize / 2;
     let src = image.rgba();
-    let reflect = |i: isize, n: usize| -> usize {
-        // BORDER_REFLECT_101
-        let n = n as isize;
-        if n == 1 {
-            return 0;
+    // BORDER_REFLECT_101 index tables: entry k of position i is the source index for tap k.
+    let reflect_table = |n: usize| -> Vec<usize> {
+        let last = n as isize - 1;
+        let mut table = Vec::with_capacity(n * kernel.len());
+        for i in 0..n as isize {
+            for k in 0..kernel.len() as isize {
+                let mut j = i + k - radius;
+                if last == 0 {
+                    j = 0;
+                }
+                while j < 0 || j > last {
+                    j = if j < 0 { -j } else { 2 * last - j };
+                }
+                table.push(j as usize);
+            }
         }
-        let mut i = i;
-        while i < 0 || i >= n {
-            i = if i < 0 { -i } else { 2 * (n - 1) - i };
-        }
-        i as usize
+        table
     };
+    let (xs, ys) = (reflect_table(w), reflect_table(h));
+    let taps = kernel.len();
+
     let mut horizontal = vec![0f32; w * h * 4];
-    for y in 0..h {
+    for_rows(&mut horizontal, w * 4, |y, out| {
+        let line = &src[y * w * 4..(y + 1) * w * 4];
         for x in 0..w {
-            for c in 0..4 {
-                let mut acc = 0f32;
-                for (k, weight) in kernel.iter().enumerate() {
-                    let sx = reflect(x as isize + k as isize - radius as isize, w);
-                    acc += f32::from(src[(y * w + sx) * 4 + c]) * weight;
+            let mut acc = [0f32; 4];
+            for (k, weight) in kernel.iter().enumerate() {
+                let p = &line[xs[x * taps + k] * 4..][..4];
+                for c in 0..4 {
+                    acc[c] += f32::from(p[c]) * weight;
                 }
-                horizontal[(y * w + x) * 4 + c] = acc;
             }
+            out[x * 4..x * 4 + 4].copy_from_slice(&acc);
         }
-    }
+    });
     let mut out = vec![0u8; w * h * 4];
-    for y in 0..h {
-        for x in 0..w {
-            for c in 0..4 {
-                let mut acc = 0f32;
-                for (k, weight) in kernel.iter().enumerate() {
-                    let sy = reflect(y as isize + k as isize - radius as isize, h);
-                    acc += horizontal[(sy * w + x) * 4 + c] * weight;
-                }
-                let blurred = f32::from(saturate(acc));
-                let i = (y * w + x) * 4 + c;
-                out[i] = saturate(f32::from(src[i]) * 1.25 - blurred * 0.25);
+    for_rows(&mut out, w * 4, |y, row| {
+        let mut acc = vec![0f32; w * 4];
+        for (k, weight) in kernel.iter().enumerate() {
+            let sy = ys[y * taps + k];
+            for (a, v) in acc.iter_mut().zip(&horizontal[sy * w * 4..(sy + 1) * w * 4]) {
+                *a += v * weight;
             }
         }
-    }
+        let original = &src[y * w * 4..(y + 1) * w * 4];
+        for ((o, a), s) in row.iter_mut().zip(&acc).zip(original) {
+            let blurred = f32::from(saturate(*a));
+            *o = saturate(f32::from(*s) * 1.25 - blurred * 0.25);
+        }
+    });
     DecodedImage::from_rgba(w as u32, h as u32, out).expect("buffer size matches")
 }
 

@@ -8,6 +8,7 @@
 mod canvas;
 mod controls;
 mod gl;
+mod view;
 mod viewer;
 
 use std::cell::RefCell;
@@ -24,7 +25,8 @@ use canvas::ImageCanvas;
 use controls::Ui;
 use qimgv_config::{Config, Shortcuts};
 use qimgv_core::Action;
-use viewer::{FitMode, ViewerState};
+use view::ViewSettings;
+use viewer::ViewerState;
 
 const WINDOW_WIDTH: i32 = 800;
 const WINDOW_HEIGHT: i32 = 600;
@@ -161,7 +163,12 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) 
         .default_height(WINDOW_HEIGHT)
         .build();
 
-    let canvas = ImageCanvas::new();
+    let settings = &config.settings;
+    let canvas = ImageCanvas::new(
+        ViewSettings::from_settings(settings),
+        settings.scaling_filter,
+        settings.smooth_upscaling,
+    );
 
     // Empty GL probe: the R1 gate and the M5 video seam. Kept out of the image path because
     // GLArea framebuffers use the integer surface scale and would resample at 1.6.
@@ -196,6 +203,10 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) 
         status: status.clone(),
         state: Rc::new(RefCell::new(ViewerState::new(limit_mib))),
         shortcuts: Shortcuts::from_ini(&config.settings_ini),
+        image_scrolling: settings.image_scrolling,
+        trackpad_detection: settings.trackpad_detection,
+        mouse_scrolling_speed: f64::from(settings.mouse_scrolling_speed),
+        right_button_consumed: std::cell::Cell::new(false),
     });
     eprintln!(
         "config {}: {} shortcuts, memory limit {limit_mib} MiB",
@@ -228,7 +239,7 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) 
             let canvas = focus_canvas.clone();
             surface.connect_scale_notify(move |surface| {
                 eprintln!("surface scale changed to {}", surface.scale());
-                canvas.queue_draw();
+                canvas.sync_viewport();
             });
         }
     });
@@ -286,7 +297,7 @@ fn load_current(ui: &Ui) {
     let result = ui.state.borrow_mut().reload_current();
     match result {
         Ok(image) => {
-            ui.canvas.set_texture(Some(texture_from(&image)));
+            ui.canvas.show_image(image);
             ui.status.set_visible(false);
             let title = ui
                 .state
@@ -299,24 +310,6 @@ fn load_current(ui: &Ui) {
         }
         Err(error) => show_status(&ui.status, &error),
     }
-}
-
-fn texture_from(image: &qimgv_core::DecodedImage) -> gdk::Texture {
-    let bytes = glib::Bytes::from_owned(image.rgba().to_vec());
-    let stride = image.width() as usize * 4;
-    gdk::MemoryTexture::new(
-        image.width() as i32,
-        image.height() as i32,
-        gdk::MemoryFormat::R8g8b8a8,
-        &bytes,
-        stride,
-    )
-    .upcast()
-}
-
-fn set_fit(canvas: &ImageCanvas, fit: FitMode) {
-    canvas.set_fit_mode(fit);
-    eprintln!("fit mode: {}", fit.name());
 }
 
 fn show_status(status: &gtk::Label, message: &str) {
