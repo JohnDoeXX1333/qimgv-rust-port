@@ -19,6 +19,7 @@ qimgv-config.workspace = true
 gtk4.workspace = true
 glow.workspace = true
 libloading.workspace = true
+notify = "8.2"
 
 [lints]
 workspace = true

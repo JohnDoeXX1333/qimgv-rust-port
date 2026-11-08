@@ -11,6 +11,7 @@ mod crop;
 mod edits;
 mod gl;
 mod info;
+mod navigation;
 mod view;
 mod viewer;
 
@@ -235,7 +236,15 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) 
         window: window.clone(),
         canvas: canvas.clone(),
         status: status.clone(),
-        state: Rc::new(RefCell::new(ViewerState::new(limit_mib))),
+        state: Rc::new(RefCell::new({
+            let mut state = ViewerState::new(limit_mib);
+            state.options = qimgv_dirmodel::ListOptions {
+                sorting_mode: settings.sorting_mode,
+                sort_folders: settings.sort_folders,
+                show_hidden: settings.show_hidden_files,
+            };
+            state
+        })),
         shortcuts: Shortcuts::from_ini(&config.settings_ini),
         image_scrolling: settings.image_scrolling,
         trackpad_detection: settings.trackpad_detection,
@@ -250,6 +259,13 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) 
         window_title_extended_info: settings.window_title_extended_info,
         zoom_indicator_mode: settings.zoom_indicator_mode,
         cursor_autohiding: settings.cursor_autohiding,
+        folder_end_action: settings.folder_end_action,
+        loop_slideshow: settings.loop_slideshow,
+        slideshow_interval_ms: settings.slideshow_interval_ms,
+        info_bar_windowed: settings.info_bar_windowed,
+        slideshow: RefCell::new(None),
+        watcher: RefCell::new(None),
+        watch_generation: std::cell::Cell::new(0),
         show_save_overlay: settings.show_save_overlay,
         jpeg_quality: u8::try_from(settings.jpeg_save_quality).unwrap_or(95),
     });
@@ -271,7 +287,10 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) 
     if let Some(path) = path.as_deref() {
         let opened = ui.state.borrow_mut().open(path);
         match opened {
-            Ok(()) => load_current(&ui),
+            Ok(()) => {
+                load_current(&ui);
+                navigation::watch(&ui);
+            }
             Err(error) => show_status(&status, &error),
         }
     } else {
@@ -371,13 +390,6 @@ fn install_gl_probe(area: &gtk::GLArea) {
 fn format_framebuffer(renderer: &gl::Renderer) -> String {
     let (width, height) = renderer.framebuffer_size();
     format!("framebuffer {width}x{height}")
-}
-
-fn step_and_refresh(ui: &Ui, forward: bool) {
-    if !ui.state.borrow_mut().step(forward) {
-        return;
-    }
-    load_current(ui);
 }
 
 pub(crate) fn load_current(ui: &Ui) {

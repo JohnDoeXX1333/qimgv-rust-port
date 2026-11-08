@@ -124,6 +124,16 @@ pub fn update(ui: &Ui) {
             title.push_str(&format!("  -  {size}"));
         }
     }
+    let mut states = String::new();
+    if crate::navigation::slideshow_active(ui) {
+        states.push_str(" [slideshow]");
+    }
+    if ui.state.borrow().randomizer.is_some() {
+        states.push_str(" [shuffle]");
+    }
+    if !ui.info_bar_windowed && !states.is_empty() {
+        title.push_str(&format!(" -{states}"));
+    }
     if edited {
         title = format!("* {title}");
     }

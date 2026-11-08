@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use qimgv_core::{DecodedImage, ImageDecoder};
 use qimgv_decode::{DEFAULT_MEMORY_ALLOCATION_LIMIT_MIB, StaticDecoder};
-use qimgv_dirmodel::DirectoryModel;
+use qimgv_dirmodel::{DirectoryModel, ListOptions, Randomizer};
 
 /// Everything the window needs for the M1 viewer: the directory position and the decoder.
 /// Config values land here in M2.
@@ -17,6 +17,9 @@ pub struct ViewerState {
     /// `imageEdited`).
     pub original: Option<Arc<DecodedImage>>,
     pub edited: Option<Arc<DecodedImage>>,
+    pub options: ListOptions,
+    /// Set while shuffle mode is on.
+    pub randomizer: Option<Randomizer>,
 }
 
 impl ViewerState {
@@ -28,15 +31,17 @@ impl ViewerState {
             limit_bytes: limit_mib * 1024 * 1024,
             original: None,
             edited: None,
+            options: ListOptions::default(),
+            randomizer: None,
         }
     }
 
     /// Opens a file or a directory. A directory selects its first entry.
     pub fn open(&mut self, path: &Path) -> Result<(), String> {
         let model = if path.is_dir() {
-            DirectoryModel::open(path)
+            DirectoryModel::open_with(path, &self.options)
         } else {
-            DirectoryModel::open_at(path)
+            DirectoryModel::open_at_with(path, &self.options)
         }
         .map_err(|error| error.to_string())?;
         self.model = Some(model);
@@ -68,18 +73,6 @@ impl ViewerState {
 
     pub fn current_path(&self) -> Option<PathBuf> {
         Some(self.model.as_ref()?.current()?.path().to_path_buf())
-    }
-
-    /// Moves the directory index. Returns whether the selection changed.
-    pub fn step(&mut self, forward: bool) -> bool {
-        let Some(model) = self.model.as_mut() else {
-            return false;
-        };
-        if forward {
-            model.next_entry().is_some()
-        } else {
-            model.prev_entry().is_some()
-        }
     }
 }
 

@@ -50,6 +50,13 @@ pub struct Ui {
     pub window_title_extended_info: bool,
     pub zoom_indicator_mode: i32,
     pub cursor_autohiding: bool,
+    pub folder_end_action: i32,
+    pub loop_slideshow: bool,
+    pub slideshow_interval_ms: i32,
+    pub info_bar_windowed: bool,
+    pub slideshow: RefCell<Option<glib::SourceId>>,
+    pub watcher: RefCell<Option<notify::RecommendedWatcher>>,
+    pub watch_generation: Cell<u64>,
     pub show_save_overlay: bool,
     pub jpeg_quality: u8,
 }
@@ -244,8 +251,14 @@ fn dispatch(ui: &Rc<Ui>, token: &str) -> bool {
 fn run(ui: &Rc<Ui>, action: Action) {
     let canvas = &ui.canvas;
     match action {
-        Action::NextImage => crate::step_and_refresh(ui, true),
-        Action::PrevImage => crate::step_and_refresh(ui, false),
+        Action::NextImage => crate::navigation::step(ui, true),
+        Action::PrevImage => crate::navigation::step(ui, false),
+        Action::JumpToFirst => crate::navigation::jump(ui, false),
+        Action::JumpToLast => crate::navigation::jump(ui, true),
+        Action::NextDirectory => crate::navigation::directory(ui, true, false),
+        Action::PrevDirectory => crate::navigation::directory(ui, false, false),
+        Action::ToggleShuffle => crate::navigation::toggle_shuffle(ui),
+        Action::ToggleSlideshow => crate::navigation::toggle_slideshow(ui),
         Action::FitWindow => canvas.with_view(|v| v.set_fit_mode(Fit::Window)),
         Action::FitWidth => canvas.with_view(|v| v.set_fit_mode(Fit::Width)),
         Action::FitNormal => canvas.with_view(|v| v.set_fit_mode(Fit::Original)),

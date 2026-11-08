@@ -123,3 +123,101 @@ fn missing_directory_is_rejected() {
         Err(DirectoryError::NotADirectory { .. })
     ));
 }
+
+// M4: expected orders follow upstream's comparators (directorymanager.cpp:23-60).
+
+fn write_sized(dir: &TempDir, name: &str, bytes: usize) {
+    fs::write(dir.path().join(name), vec![0u8; bytes]).unwrap();
+}
+
+fn opts(sorting_mode: i32) -> qimgv_dirmodel::ListOptions {
+    qimgv_dirmodel::ListOptions { sorting_mode, sort_folders: true, show_hidden: false }
+}
+
+#[test]
+fn size_modes_sort_by_byte_count() {
+    let dir = TempDir::new();
+    write_sized(&dir, "a.png", 300);
+    write_sized(&dir, "b.png", 100);
+    write_sized(&dir, "c.png", 200);
+    let asc = DirectoryModel::open_with(dir.path(), &opts(2)).unwrap();
+    assert_eq!(names(&asc), ["b.png", "c.png", "a.png"]);
+    let desc = DirectoryModel::open_with(dir.path(), &opts(3)).unwrap();
+    assert_eq!(names(&desc), ["a.png", "c.png", "b.png"]);
+}
+
+#[test]
+fn time_modes_sort_by_modification_time() {
+    let dir = TempDir::new();
+    for (name, secs) in [("x.png", 3_000), ("y.png", 1_000), ("z.png", 2_000)] {
+        dir.touch(name);
+        let file = fs::File::options().write(true).open(dir.path().join(name)).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs)).unwrap();
+    }
+    let asc = DirectoryModel::open_with(dir.path(), &opts(4)).unwrap();
+    assert_eq!(names(&asc), ["y.png", "z.png", "x.png"]);
+    let desc = DirectoryModel::open_with(dir.path(), &opts(5)).unwrap();
+    assert_eq!(names(&desc), ["x.png", "z.png", "y.png"]);
+}
+
+#[test]
+fn name_desc_and_hidden_files() {
+    let dir = TempDir::new();
+    for name in ["img2.png", "img10.png", "img1.png", ".hidden.png"] {
+        dir.touch(name);
+    }
+    let desc = DirectoryModel::open_with(dir.path(), &opts(1)).unwrap();
+    assert_eq!(names(&desc), ["img10.png", "img2.png", "img1.png"]);
+    let shown = qimgv_dirmodel::ListOptions { show_hidden: true, ..opts(0) };
+    let all = DirectoryModel::open_with(dir.path(), &shown).unwrap();
+    assert_eq!(names(&all), [".hidden.png", "img1.png", "img2.png", "img10.png"]);
+}
+
+#[test]
+fn step_wraps_only_when_looping() {
+    let dir = TempDir::new();
+    for name in ["1.png", "2.png"] {
+        dir.touch(name);
+    }
+    let mut model = DirectoryModel::open(dir.path()).unwrap();
+    assert!(model.step(true, false));
+    assert!(!model.step(true, false));
+    assert_eq!(model.index(), Some(1));
+    assert!(model.step(true, true));
+    assert_eq!(model.index(), Some(0));
+    assert!(model.step(false, true));
+    assert_eq!(model.index(), Some(1));
+}
+
+#[test]
+fn sibling_directories_in_path_order() {
+    let root = TempDir::new();
+    for sub in ["d1", "d2", "d10"] {
+        fs::create_dir(root.path().join(sub)).unwrap();
+    }
+    let model = DirectoryModel::open(&root.path().join("d2")).unwrap();
+    assert_eq!(model.sibling_directory(true), Some(root.path().join("d10")));
+    assert_eq!(model.sibling_directory(false), Some(root.path().join("d1")));
+    let last = DirectoryModel::open(&root.path().join("d10")).unwrap();
+    assert_eq!(last.sibling_directory(true), None);
+}
+
+#[test]
+fn randomizer_walks_a_shuffled_order() {
+    // Randomizer::next/prev step through a permutation and reshuffle at its ends, keeping
+    // the current item, so consecutive results never repeat and every item comes up.
+    for seed in [1, 42, 7_777] {
+        let mut r = qimgv_dirmodel::Randomizer::new(20, seed);
+        r.set_current(5);
+        let mut last = 5;
+        let mut seen = [false; 20];
+        for step in 0..200 {
+            let value = if step % 7 == 6 { r.prev_index() } else { r.next_index() }.unwrap();
+            assert!(value < 20);
+            assert_ne!(value, last, "seed {seed} step {step}");
+            seen[value] = true;
+            last = value;
+        }
+        assert!(seen.iter().all(|s| *s), "seed {seed}");
+    }
+}
