@@ -1,6 +1,6 @@
 [package]
 name = "qimgv-config"
-description = "Lane crate for the qimgv Rust port"
+description = "QSettings reader, typed settings and shortcut registry for the qimgv Rust port"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+qimgv-core.workspace = true
 
 [lints]
 workspace = true

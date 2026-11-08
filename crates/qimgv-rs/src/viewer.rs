@@ -78,11 +78,12 @@ pub struct ViewerState {
 }
 
 impl ViewerState {
-    pub fn new() -> Self {
+    /// `limit_mib` is upstream's `memoryAllocationLimit`, already clamped by the config.
+    pub fn new(limit_mib: u64) -> Self {
         Self {
             model: None,
             decoder: StaticDecoder::new(),
-            limit_bytes: DEFAULT_MEMORY_ALLOCATION_LIMIT_MIB * 1024 * 1024,
+            limit_bytes: limit_mib * 1024 * 1024,
         }
     }
 
@@ -137,7 +138,7 @@ impl ViewerState {
 
 impl Default for ViewerState {
     fn default() -> Self {
-        Self::new()
+        Self::new(DEFAULT_MEMORY_ALLOCATION_LIMIT_MIB)
     }
 }
 

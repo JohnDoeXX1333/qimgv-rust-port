@@ -1,16 +1,17 @@
-//! qimgv-rs: the M1 GTK4 viewer.
+//! qimgv-rs: the GTK4 viewer binary.
 //!
 //! Opens a file or a directory, draws one image through the GSK snapshot pipeline at
-//! physical-pixel geometry, steps next and previous, and exits on Ctrl+Q or the window close
-//! button. A small empty `GtkGLArea` stays in the corner: it proves the desktop GL context
+//! physical-pixel geometry and runs actions through the user's qimgv shortcut config (read
+//! only). A small empty `GtkGLArea` stays in the corner: it proves the desktop GL context
 //! and proc-address loading that the M5 video path needs.
 
 mod canvas;
+mod controls;
 mod gl;
 mod viewer;
 
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gtk4 as gtk;
@@ -20,6 +21,9 @@ use gtk::glib;
 use gtk::prelude::*;
 
 use canvas::ImageCanvas;
+use controls::Ui;
+use qimgv_config::{Config, Shortcuts};
+use qimgv_core::Action;
 use viewer::{FitMode, ViewerState};
 
 const WINDOW_WIDTH: i32 = 800;
@@ -29,12 +33,21 @@ const GL_PROBE_SIZE: i32 = 8;
 const USAGE: &str = "\
 qimgv-rs - minimal GTK4 image viewer
 
-Usage: qimgv-rs [PATH]
+Usage: qimgv-rs [--config-dir DIR] [PATH]
 
 PATH is an image file or a directory. With a directory the first image is opened.
+Shortcuts come from DIR/qimgv.conf (default ~/.config/qimgv), which is only read.
 
-Keys: Right/WheelDown next, Left/WheelUp previous, 1 fit window, 3 pixels 1:1, Ctrl+Q exit.
+Test interface:
+  --list-actions          print every action name and exit
+  --test-shortcut TOKEN   print the action bound to TOKEN (e.g. Ctrl+Q) and exit
 ";
+
+enum Command {
+    View(Option<PathBuf>),
+    ListActions,
+    TestShortcut(String),
+}
 
 const CSS: &str = r#"
 window { background-color: #1c1c1e; }
@@ -48,19 +61,52 @@ label.status {
 "#;
 
 fn main() -> glib::ExitCode {
-    let path = match parse_args() {
-        Ok(path) => path,
+    let (command, config_dir) = match parse_args() {
+        Ok(parsed) => parsed,
         Err(message) => {
             eprintln!("{message}");
             return glib::ExitCode::FAILURE;
         }
     };
+    let config = load_config(config_dir.as_deref());
+    let path = match command {
+        Command::ListActions => {
+            for action in Action::ALL {
+                println!("{action}");
+            }
+            return glib::ExitCode::SUCCESS;
+        }
+        Command::TestShortcut(token) => {
+            let shortcuts = Shortcuts::from_ini(&config.settings_ini);
+            return match shortcuts.get(&token) {
+                Some(binding) => {
+                    println!("{token} -> {}", binding.name());
+                    glib::ExitCode::SUCCESS
+                }
+                None => {
+                    println!("{token} -> unbound");
+                    glib::ExitCode::FAILURE
+                }
+            };
+        }
+        Command::View(path) => path,
+    };
     prefer_desktop_gl();
     let app = gtk::Application::builder()
         .application_id("io.github.qimgv_rs.QimgvRs")
         .build();
-    app.connect_activate(move |app| build_window(app, path.clone()));
+    app.connect_activate(move |app| build_window(app, path.clone(), &config));
     app.run_with_args::<&str>(&[])
+}
+
+/// Reads the qimgv config directory. A missing or unreadable directory falls back to
+/// upstream defaults with a warning; the files are never written.
+fn load_config(dir: Option<&Path>) -> Config {
+    let dir = dir.map(Path::to_path_buf).or_else(Config::default_dir).unwrap_or_default();
+    Config::load(&dir).unwrap_or_else(|error| {
+        eprintln!("cannot read config in {}: {error}; using defaults", dir.display());
+        Config::load(Path::new("/nonexistent")).expect("missing files read as defaults")
+    })
 }
 
 /// On NVIDIA EGL, GDK prepares the display's shared GL context as GLES first, after which a
@@ -78,14 +124,21 @@ fn prefer_desktop_gl() {
     std::env::set_var("GDK_DEBUG", value);
 }
 
-fn parse_args() -> Result<Option<PathBuf>, String> {
+fn parse_args() -> Result<(Command, Option<PathBuf>), String> {
     let mut positional = Vec::new();
-    for argument in std::env::args().skip(1) {
+    let mut config_dir = None;
+    let mut command = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(argument) = args.next() {
+        let mut value_of = |name: &str| args.next().ok_or(format!("{name} needs a value\n\n{USAGE}"));
         match argument.as_str() {
             "-h" | "--help" => {
                 print!("{USAGE}");
                 std::process::exit(0);
             }
+            "--config-dir" => config_dir = Some(PathBuf::from(value_of("--config-dir")?)),
+            "--list-actions" => command = Some(Command::ListActions),
+            "--test-shortcut" => command = Some(Command::TestShortcut(value_of("--test-shortcut")?)),
             value if value.starts_with('-') => {
                 return Err(format!("unknown option: {value}\n\n{USAGE}"));
             }
@@ -95,10 +148,10 @@ fn parse_args() -> Result<Option<PathBuf>, String> {
     if positional.len() > 1 {
         return Err(format!("expected at most one path\n\n{USAGE}"));
     }
-    Ok(positional.pop())
+    Ok((command.unwrap_or(Command::View(positional.pop())), config_dir))
 }
 
-fn build_window(app: &gtk::Application, path: Option<PathBuf>) {
+fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) {
     install_css();
 
     let window = gtk::ApplicationWindow::builder()
@@ -136,12 +189,24 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>) {
     overlay.add_overlay(&status);
     window.set_child(Some(&overlay));
 
-    let state = Rc::new(RefCell::new(ViewerState::new()));
+    let limit_mib = u64::try_from(config.settings.memory_allocation_limit_mib).unwrap_or(1024);
+    let ui = Rc::new(Ui {
+        window: window.clone(),
+        canvas: canvas.clone(),
+        status: status.clone(),
+        state: Rc::new(RefCell::new(ViewerState::new(limit_mib))),
+        shortcuts: Shortcuts::from_ini(&config.settings_ini),
+    });
+    eprintln!(
+        "config {}: {} shortcuts, memory limit {limit_mib} MiB",
+        config.dir.display(),
+        ui.shortcuts.len()
+    );
 
     if let Some(path) = path.as_deref() {
-        let opened = state.borrow_mut().open(path);
+        let opened = ui.state.borrow_mut().open(path);
         match opened {
-            Ok(()) => load_current(&state, &canvas, &status, &window),
+            Ok(()) => load_current(&ui),
             Err(error) => show_status(&status, &error),
         }
     } else {
@@ -149,8 +214,7 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>) {
     }
 
     install_gl_probe(&probe);
-    install_keyboard(&window, &state, &canvas, &status);
-    install_scroll(&window, &state, &canvas, &status);
+    controls::install(&ui);
 
     let focus_canvas = canvas.clone();
     window.connect_map(move |window| {
@@ -211,104 +275,29 @@ fn format_framebuffer(renderer: &gl::Renderer) -> String {
     format!("framebuffer {width}x{height}")
 }
 
-fn install_keyboard(
-    window: &gtk::ApplicationWindow,
-    state: &Rc<RefCell<ViewerState>>,
-    canvas: &ImageCanvas,
-    status: &gtk::Label,
-) {
-    let controller = gtk::EventControllerKey::new();
-    let state = state.clone();
-    let canvas = canvas.clone();
-    let status = status.clone();
-    let window_clone = window.clone();
-    controller.connect_key_pressed(move |_, key, _keycode, modifiers| {
-        let control = modifiers.contains(gdk::ModifierType::CONTROL_MASK);
-        if control && matches!(key, gdk::Key::q | gdk::Key::Q | gdk::Key::w | gdk::Key::W) {
-            window_clone.close();
-            return glib::Propagation::Stop;
-        }
-        match key {
-            gdk::Key::Right => {
-                step_and_refresh(&state, &canvas, &status, &window_clone, true);
-                glib::Propagation::Stop
-            }
-            gdk::Key::Left => {
-                step_and_refresh(&state, &canvas, &status, &window_clone, false);
-                glib::Propagation::Stop
-            }
-            gdk::Key::_1 => {
-                set_fit(&canvas, FitMode::Fit);
-                glib::Propagation::Stop
-            }
-            gdk::Key::_3 => {
-                set_fit(&canvas, FitMode::Normal);
-                glib::Propagation::Stop
-            }
-            _ => glib::Propagation::Proceed,
-        }
-    });
-    window.add_controller(controller);
-}
-
-fn install_scroll(
-    window: &gtk::ApplicationWindow,
-    state: &Rc<RefCell<ViewerState>>,
-    canvas: &ImageCanvas,
-    status: &gtk::Label,
-) {
-    let controller = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
-    let state = state.clone();
-    let canvas = canvas.clone();
-    let status = status.clone();
-    let window_clone = window.clone();
-    controller.connect_scroll(move |_, _dx, dy| {
-        if dy > 0.0 {
-            step_and_refresh(&state, &canvas, &status, &window_clone, true);
-            glib::Propagation::Stop
-        } else if dy < 0.0 {
-            step_and_refresh(&state, &canvas, &status, &window_clone, false);
-            glib::Propagation::Stop
-        } else {
-            glib::Propagation::Proceed
-        }
-    });
-    window.add_controller(controller);
-}
-
-fn step_and_refresh(
-    state: &Rc<RefCell<ViewerState>>,
-    canvas: &ImageCanvas,
-    status: &gtk::Label,
-    window: &gtk::ApplicationWindow,
-    forward: bool,
-) {
-    if !state.borrow_mut().step(forward) {
+fn step_and_refresh(ui: &Ui, forward: bool) {
+    if !ui.state.borrow_mut().step(forward) {
         return;
     }
-    load_current(state, canvas, status, window);
+    load_current(ui);
 }
 
-fn load_current(
-    state: &Rc<RefCell<ViewerState>>,
-    canvas: &ImageCanvas,
-    status: &gtk::Label,
-    window: &gtk::ApplicationWindow,
-) {
-    let result = state.borrow_mut().reload_current();
+fn load_current(ui: &Ui) {
+    let result = ui.state.borrow_mut().reload_current();
     match result {
         Ok(image) => {
-            canvas.set_texture(Some(texture_from(&image)));
-            status.set_visible(false);
-            let title = state
+            ui.canvas.set_texture(Some(texture_from(&image)));
+            ui.status.set_visible(false);
+            let title = ui
+                .state
                 .borrow()
                 .current_name()
                 .map(|name| format!("{name} - qimgv-rs"));
             if let Some(title) = title {
-                window.set_title(Some(&title));
+                ui.window.set_title(Some(&title));
             }
         }
-        Err(error) => show_status(status, &error),
+        Err(error) => show_status(&ui.status, &error),
     }
 }
 

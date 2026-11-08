@@ -26,17 +26,29 @@ Rule of thumb: a lane may depend on `qimgv-core`; it must not depend on another 
 The binary crate is the only place where lanes meet, and it is edited by whoever integrates the
 current milestone.
 
-## M1 controls
+## Config and shortcuts (M2)
 
-Hardcoded until the config layer lands in M2, using the bindings of the live qimgv config:
+The viewer reads the existing qimgv config: `~/.config/qimgv/qimgv.conf`, `savedState.conf`
+and `theme.conf` (or `--config-dir DIR`). Reversible default: the files are only read,
+never written; switching back to qimgv needs no migration.
 
-| Key | Action |
-|---|---|
-| Right, WheelDown | `nextImage` |
-| Left, WheelUp | `prevImage` |
-| 1 | `fitWindow` |
-| 3 | `fitNormal` (1:1 physical pixels) |
-| Ctrl+Q, Ctrl+W | `exit` |
+- `qimgv-config::ini` is a read-only port of Qt 6.10's QSettings INI reader (quoting,
+  escapes, comma lists, `@Rect`, `@@`, `%XX` keys, `;` comments).
+- `Settings`, `SavedState` and `Theme` carry upstream's defaults and clamps from
+  `settings.cpp`.
+- `[Controls] shortcuts` is parsed as upstream does: `eq` means `=`, the last duplicate key
+  wins, unknown actions and missing `s:` scripts are dropped, an empty list falls back to
+  upstream's 69 default bindings. Upstream's version-upgrade remapping is not ported; it only runs
+  when `lastVer*` is older than the build, and it writes the config.
+- Key events are translated with upstream's Linux scancode table (GTK4 on Wayland reports
+  the same xkb keycodes), modifiers in `Alt+Ctrl+Shift+` order, and Shift plus a printable
+  non-letter producing the typed character (`Shift+=` is `+`).
+
+Actions implemented so far: `nextImage`, `prevImage`, `fitWindow`, `fitNormal`,
+`toggleFitMode`, `toggleFullscreen`, `closeFullScreenOrExit`, `exit`. Every other bound
+action logs `action NAME: not implemented yet`.
+
+Test interface: `qimgv-rs --list-actions`, `qimgv-rs --test-shortcut TOKEN`.
 
 ## Build
 
@@ -74,6 +86,18 @@ session's Hyprland output at scale 1.6 and a `grim` screenshot.
 
 Known gap: the full-resolution texture upload makes first paint of large images slow. Viewport
 pre-scaling (upstream's scaler) lands in M3.
+
+## M2 acceptance results (2026-11-08)
+
+| Check | Result |
+|---|---|
+| Unit tests on a snapshot of the live `[Controls]` line (72 bindings) | every binding, fed as a synthetic key, wheel or mouse event through the translator, dispatches the action named in the raw config text |
+| Keycode probe, 16 keys injected with `hyprctl dispatch sendshortcut` | GTK keycodes equal upstream's X11 table (3=12, Right=114, F2=68, `=`=21, KP_Add=86, ...) |
+| Live run, 60 key combinations injected into the app | 60 of 60 dispatched the action `--test-shortcut` reports for the live config; Esc exited |
+| Config untouched | `strace` shows `qimgv.conf`, `savedState.conf`, `theme.conf` opened `O_RDONLY` only; sha256 and mtime unchanged |
+
+Not verified live: physical keypresses (only synthetic `sendshortcut` input), mouse button and
+wheel tokens (unit-tested; Hyprland has no click injection), the horizontal-wheel sign.
 
 ## Planned documents
 
