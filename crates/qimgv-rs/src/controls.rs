@@ -53,6 +53,7 @@ pub struct Ui {
     pub use_preloader: bool,
     pub video: crate::video::VideoWidgets,
     pub movie: crate::movie::Movie,
+    pub menu: gtk::Box,
     pub transfer: crate::fileops::TransferOverlay,
     pub confirm_trash: bool,
     pub confirm_delete: bool,
@@ -85,6 +86,10 @@ pub fn install(ui: &Rc<Ui>) {
             return glib::Propagation::Stop;
         }
         if crate::fileops::handle_key(&key_ui, keyval) {
+            return glib::Propagation::Stop;
+        }
+        if crate::menu::is_open(&key_ui) && keyval == gdk::Key::Escape {
+            crate::menu::hide(&key_ui);
             return glib::Propagation::Stop;
         }
         // The folder grid handles its own navigation and activation keys, as upstream's
@@ -160,7 +165,19 @@ fn install_clicks(ui: &Rc<Ui>) {
     let click = gtk::GestureClick::new();
     click.set_button(0);
     let press_ui = ui.clone();
-    click.connect_pressed(move |gesture, n_press, _, _| {
+    click.connect_pressed(move |gesture, n_press, x, y| {
+        // A click outside the open context menu closes it, as a popup would.
+        if crate::menu::is_open(&press_ui) {
+            let inside = press_ui
+                .menu
+                .compute_bounds(&press_ui.window)
+                .is_some_and(|b| b.contains_point(&gtk::graphene::Point::new(x as f32, y as f32)));
+            if !inside {
+                crate::menu::hide(&press_ui);
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                return;
+            }
+        }
         if gesture.current_button() == 3 {
             press_ui.right_button_consumed.set(false);
         }
@@ -282,6 +299,12 @@ fn dispatch(ui: &Rc<Ui>, token: &str) -> bool {
     true
 }
 
+/// Runs an action from outside the shortcut path (menus), logged like a shortcut.
+pub fn run_action(ui: &Rc<Ui>, action: Action) {
+    eprintln!("action {} <- menu", action.as_str());
+    run(ui, action);
+}
+
 fn run(ui: &Rc<Ui>, action: Action) {
     let canvas = &ui.canvas;
     match action {
@@ -314,6 +337,8 @@ fn run(ui: &Rc<Ui>, action: Action) {
         Action::Resize => crate::edits::resize_dialog(ui),
         Action::Crop => crate::crop::toggle(ui),
         Action::ToggleImageInfo => crate::info::toggle_exif(ui),
+        Action::ContextMenu => crate::menu::show(ui),
+        Action::Open => crate::open_dialog(ui),
         Action::CopyFile => crate::fileops::open_copy(ui),
         Action::MoveFile => crate::fileops::open_move(ui),
         Action::MoveToTrash => crate::fileops::remove(ui, true),

@@ -230,6 +230,7 @@ pub fn rename_dialog(ui: &Rc<Ui>) {
         .transient_for(&ui.window)
         .application(&ui.window.application().expect("window has an application"))
         .resizable(false)
+        .css_classes(["qimgv-dialog"])
         .build();
     let entry = gtk::Entry::new();
     entry.set_text(&name);

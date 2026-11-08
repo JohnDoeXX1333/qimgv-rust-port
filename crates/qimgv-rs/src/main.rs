@@ -13,8 +13,10 @@ mod fileops;
 mod folder;
 mod gl;
 mod info;
+mod menu;
 mod movie;
 mod navigation;
+mod theme;
 mod thumbs;
 mod video;
 mod view;
@@ -26,7 +28,6 @@ use std::sync::Arc;
 use std::rc::Rc;
 
 use gtk4 as gtk;
-use gtk::gdk;
 use gtk::gdk::prelude::*;
 use gtk::gio;
 use gtk::glib;
@@ -61,57 +62,6 @@ enum Command {
     TestShortcut(String),
 }
 
-const CSS: &str = r#"
-window { background-color: #1c1c1e; }
-box.save-overlay {
-    color: #f2f2f2;
-    background-color: rgba(0, 0, 0, 0.72);
-    padding: 6px 10px;
-    border-radius: 6px;
-}
-label.infobar {
-    color: #f2f2f2;
-    background-color: rgba(0, 0, 0, 0.6);
-    padding: 4px 12px;
-}
-grid.info-overlay {
-    color: #f2f2f2;
-    background-color: rgba(0, 0, 0, 0.72);
-    padding: 10px 14px;
-    border-radius: 6px;
-}
-label.zoom-indicator {
-    color: #f2f2f2;
-    background-color: rgba(0, 0, 0, 0.6);
-    padding: 4px 10px;
-    border-radius: 6px;
-}
-scrolledwindow.thumb-panel {
-    background-color: rgba(0, 0, 0, 0.85);
-}
-box.thumb-cell {
-    padding: 4px;
-}
-label.video-controls {
-    color: #f2f2f2;
-    background-color: rgba(0, 0, 0, 0.6);
-    padding: 4px 12px;
-    border-radius: 6px;
-}
-box.transfer-overlay {
-    color: #f2f2f2;
-    background-color: rgba(0, 0, 0, 0.8);
-    padding: 12px 18px;
-    border-radius: 8px;
-}
-label.status {
-    color: #f2f2f2;
-    background-color: rgba(0, 0, 0, 0.72);
-    padding: 8px 12px;
-    border-radius: 6px;
-    font-size: 14px;
-}
-"#;
 
 fn main() -> glib::ExitCode {
     let (command, config_dir) = match parse_args() {
@@ -206,7 +156,7 @@ fn parse_args() -> Result<(Command, Option<PathBuf>), String> {
 }
 
 fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) {
-    install_css();
+    theme::install(&config.theme, config.settings.use_system_color_scheme);
 
     let window = gtk::ApplicationWindow::builder()
         .application(app)
@@ -214,6 +164,7 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) 
         .default_width(WINDOW_WIDTH)
         .default_height(WINDOW_HEIGHT)
         .build();
+    window.add_css_class("qimgv");
 
     let settings = &config.settings;
     let canvas = ImageCanvas::new(
@@ -305,6 +256,7 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) 
     stack.set_hhomogeneous(false);
     stack.set_vhomogeneous(false);
     stack.add_named(&document, Some("document"));
+    folder_list.scroller.add_css_class("folder-view");
     stack.add_named(&folder_list.scroller, Some("folder"));
     stack.set_visible_child_name("document");
     window.set_child(Some(&stack));
@@ -342,6 +294,7 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) 
         use_preloader: settings.use_preloader,
         video: video_widgets,
         movie: movie::Movie::default(),
+        menu: gtk::Box::new(gtk::Orientation::Vertical, 0),
         transfer,
         confirm_trash: settings.confirm_trash,
         confirm_delete: settings.confirm_delete,
@@ -365,6 +318,8 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) 
     edits::connect_save_overlay(&ui);
     crop::connect(&ui);
     video::connect(&ui);
+    menu::build(&ui);
+    overlay.add_overlay(&ui.menu);
     let activate_ui = Rc::downgrade(&ui);
     ui.folder.connect_activate(move |index| {
         if let Some(ui) = activate_ui.upgrade() {
@@ -462,6 +417,20 @@ fn capture(window: &gtk::ApplicationWindow, canvas: &ImageCanvas, path: &Path) -
     Ok(format!("{pw}x{ph} at scale {scale}"))
 }
 
+
+/// `open`: a file chooser; the chosen file or folder opens like a command-line path.
+pub(crate) fn open_dialog(ui: &Rc<Ui>) {
+    let dialog = gtk::FileDialog::builder().title("Open image").modal(true).build();
+    if let Some(dir) = ui.state.borrow().model.as_ref().map(|m| m.directory().to_path_buf()) {
+        dialog.set_initial_folder(Some(&gio::File::for_path(dir)));
+    }
+    let ui = ui.clone();
+    dialog.open(Some(&ui.window.clone()), None::<&gio::Cancellable>, move |result| {
+        if let Some(path) = result.ok().and_then(|f| f.path()) {
+            open_path(&ui, &path);
+        }
+    });
+}
 
 /// Opens a file or directory as if passed on the command line.
 pub(crate) fn open_path(ui: &Rc<Ui>, path: &Path) {
@@ -705,15 +674,3 @@ pub(crate) fn show_status(status: &gtk::Label, message: &str) {
     status.set_visible(true);
 }
 
-fn install_css() {
-    let Some(display) = gdk::Display::default() else {
-        return;
-    };
-    let provider = gtk::CssProvider::new();
-    provider.load_from_string(CSS);
-    gtk::style_context_add_provider_for_display(
-        &display,
-        &provider,
-        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-    );
-}
