@@ -818,6 +818,7 @@ dependencies = [
  "image",
  "kamadak-exif",
  "md-5",
+ "png",
  "qimgv-core",
 ]
 

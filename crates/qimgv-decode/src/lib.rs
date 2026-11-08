@@ -8,6 +8,7 @@ pub mod edit;
 pub mod exif_info;
 pub mod save;
 pub mod scale;
+pub mod thumbnail;
 
 use std::fs::File;
 use std::io::{BufReader, Read};

@@ -12,6 +12,7 @@ qimgv-core.workspace = true
 image.workspace = true
 kamadak-exif.workspace = true
 md-5.workspace = true
+png = "0.18"
 
 [lints]
 workspace = true
