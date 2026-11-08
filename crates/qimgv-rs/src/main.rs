@@ -7,6 +7,7 @@
 
 mod canvas;
 mod controls;
+mod crop;
 mod edits;
 mod gl;
 mod view;
@@ -198,9 +199,11 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) 
     status.set_visible(false);
 
     let save_overlay = edits::build_save_overlay();
+    let crop_overlay = crop::build_overlay();
 
     let overlay = gtk::Overlay::new();
     overlay.set_child(Some(&canvas));
+    overlay.add_overlay(&crop_overlay);
     overlay.add_overlay(&probe);
     overlay.add_overlay(&status);
     overlay.add_overlay(&save_overlay);
@@ -218,10 +221,14 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) 
         mouse_scrolling_speed: f64::from(settings.mouse_scrolling_speed),
         right_button_consumed: std::cell::Cell::new(false),
         save_overlay,
+        crop: crop::CropState::default(),
+        crop_overlay,
+        default_crop_action: settings.default_crop_action,
         show_save_overlay: settings.show_save_overlay,
         jpeg_quality: u8::try_from(settings.jpeg_save_quality).unwrap_or(95),
     });
     edits::connect_save_overlay(&ui);
+    crop::connect(&ui);
     eprintln!(
         "config {}: {} shortcuts, memory limit {limit_mib} MiB",
         config.dir.display(),

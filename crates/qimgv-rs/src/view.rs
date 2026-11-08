@@ -421,6 +421,35 @@ impl View {
         self.snap_to_edges();
     }
 
+    /// Physical viewport point to image pixel coordinates (unclamped).
+    pub fn to_image(&self, point: (f64, f64)) -> (f64, f64) {
+        let s = f64::from(self.scale);
+        ((point.0 - self.pos.0) / s, (point.1 - self.pos.1) / s)
+    }
+
+    /// Image pixel coordinates to a physical viewport point.
+    pub fn image_to_viewport(&self, point: (f64, f64)) -> (f64, f64) {
+        let s = f64::from(self.scale);
+        (self.pos.0 + point.0 * s, self.pos.1 + point.1 * s)
+    }
+
+    /// The image rectangle spanned by two viewport points, clamped to the image and
+    /// rounded to whole pixels: `(x, y, width, height)`.
+    pub fn image_rect(&self, a: (f64, f64), b: (f64, f64)) -> Option<(u32, u32, u32, u32)> {
+        let (w, h) = self.image?;
+        let (ax, ay) = self.to_image(a);
+        let (bx, by) = self.to_image(b);
+        let x0 = ax.min(bx).round().clamp(0.0, w);
+        let y0 = ay.min(by).round().clamp(0.0, h);
+        let x1 = ax.max(bx).round().clamp(0.0, w);
+        let y1 = ay.max(by).round().clamp(0.0, h);
+        (x1 > x0 && y1 > y0).then_some((x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32))
+    }
+
+    pub fn image_size(&self) -> Option<(u32, u32)> {
+        self.image.map(|(w, h)| (w as u32, h as u32))
+    }
+
     /// Whether a wheel step in direction `down` can scroll the image (`wheelEvent` mode 2).
     pub fn can_scroll_vertically(&self, down: bool) -> bool {
         let (_, sh) = self.scaled_size();
@@ -551,6 +580,16 @@ mod tests {
         assert_eq!((v.fit(), v.scale()), (Fit::Original, 1.0));
         v.toggle_fit_mode();
         assert_eq!((v.fit(), v.scale()), (Fit::Window, 0.25));
+    }
+
+    #[test]
+    fn image_rect_maps_and_clamps() {
+        // 4000x2000 at 0.25 in 1000x800: pos (0, 150).
+        let v = view(settings(), 1000.0, 800.0, 4000, 2000);
+        assert_eq!(v.image_rect((100.0, 200.0), (300.0, 250.0)), Some((400, 200, 800, 200)));
+        // Dragging past the image edges clamps to the image.
+        assert_eq!(v.image_rect((-50.0, 100.0), (2000.0, 900.0)), Some((0, 0, 4000, 2000)));
+        assert_eq!(v.image_rect((10.0, 10.0), (10.0, 10.0)), None);
     }
 
     #[test]

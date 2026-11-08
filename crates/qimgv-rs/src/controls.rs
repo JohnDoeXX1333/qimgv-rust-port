@@ -42,6 +42,9 @@ pub struct Ui {
     /// Set when a right-button gesture zoomed, so the release does not open the menu.
     pub right_button_consumed: Cell<bool>,
     pub save_overlay: gtk::Box,
+    pub crop: crate::crop::CropState,
+    pub crop_overlay: gtk::DrawingArea,
+    pub default_crop_action: i32,
     pub show_save_overlay: bool,
     pub jpeg_quality: u8,
 }
@@ -53,6 +56,9 @@ pub fn install(ui: &Rc<Ui>) {
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     let key_ui = ui.clone();
     keys.connect_key_pressed(move |_, keyval, keycode, state| {
+        if crate::crop::handle_key(&key_ui, keyval, state) {
+            return glib::Propagation::Stop;
+        }
         let token = key_token(keycode, keyval.to_unicode(), modifiers(state));
         propagation(token.is_some_and(|token| dispatch(&key_ui, &token)))
     });
@@ -103,7 +109,9 @@ fn install_scroll(ui: &Rc<Ui>) {
             }
         }
         let token = wheel_token(dx, dy, mods);
-        propagation(token.is_some_and(|token| dispatch(ui, &token)))
+        let handled = token.is_some_and(|token| dispatch(ui, &token));
+        crate::crop::redraw(ui);
+        propagation(handled)
     });
     ui.window.add_controller(scroll);
 }
@@ -252,6 +260,7 @@ fn run(ui: &Rc<Ui>, action: Action) {
         Action::Save => crate::edits::save_current(ui, None),
         Action::SaveAs => crate::edits::save_as(ui),
         Action::Resize => crate::edits::resize_dialog(ui),
+        Action::Crop => crate::crop::toggle(ui),
         Action::ToggleFullscreen => {
             if ui.window.is_fullscreen() {
                 ui.window.unfullscreen();
@@ -272,6 +281,7 @@ fn run(ui: &Rc<Ui>, action: Action) {
             return;
         }
     }
+    crate::crop::redraw(ui);
     let scale = canvas.view_scale();
     eprintln!("view: fit {:?}, scale {scale:.4}", canvas.fit());
 }

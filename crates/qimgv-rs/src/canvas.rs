@@ -207,6 +207,11 @@ impl ImageCanvas {
         result
     }
 
+    /// Reads the view without redrawing.
+    pub fn read_view<R>(&self, f: impl FnOnce(&View) -> R) -> Option<R> {
+        self.imp().view.borrow().as_ref().map(f)
+    }
+
     /// Pointer position in physical viewport pixels, `None` outside. No redraw.
     pub fn set_cursor_position(&self, position: Option<(f64, f64)>) {
         if let Some(view) = self.imp().view.borrow_mut().as_mut() {
