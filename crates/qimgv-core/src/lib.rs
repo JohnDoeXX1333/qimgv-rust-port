@@ -186,9 +186,10 @@ impl fmt::Display for DirectoryError {
 impl std::error::Error for DirectoryError {}
 
 /// Video file extensions upstream plays (`Settings::fillVideoFormats`, `upstream/qimgv/
-/// settings.cpp:279-288`).
+/// settings.cpp:279-288`), plus `mp3`: audio plays through the same mpv player, which
+/// shows embedded cover art when the file has it.
 pub const VIDEO_EXTENSIONS: &[&str] =
-    &["webm", "mp4", "m4v", "mpg", "mpeg", "mkv", "wmv", "avi", "mov", "flv"];
+    &["webm", "mp4", "m4v", "mpg", "mpeg", "mkv", "wmv", "avi", "mov", "flv", "mp3"];
 
 pub fn is_video_path(path: &Path) -> bool {
     path.extension()

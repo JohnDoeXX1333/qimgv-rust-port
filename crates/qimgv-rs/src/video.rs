@@ -150,7 +150,7 @@ pub fn connect(ui: &Rc<Ui>) {
 pub fn play(ui: &Rc<Ui>, path: &Path) {
     let video = &ui.video;
     if video.player.borrow().is_none() {
-        match Player::new(video.muted, video.volume) {
+        match Player::new(video.muted, video.volume, &ui.config_dir.join("mpv")) {
             Ok(player) => *video.player.borrow_mut() = Some(player),
             Err(error) => {
                 crate::show_status(&ui.status, &format!("video unavailable: {error}"));

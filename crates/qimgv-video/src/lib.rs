@@ -38,7 +38,10 @@ pub struct Player {
 impl Player {
     /// `MpvWidget::MpvWidget`. The handle lives for the rest of the process, as upstream's
     /// single player does; the render context borrows it.
-    pub fn new(muted: bool, volume: i64) -> Result<Self, String> {
+    ///
+    /// `mpv_config_dir` is `<config>/mpv`. As in the user's qimgv patch, mpv reads that
+    /// directory (`mpv.conf`, `scripts/`, `script-opts/`) only when it holds an `mpv.conf`.
+    pub fn new(muted: bool, volume: i64, mpv_config_dir: &Path) -> Result<Self, String> {
         // libmpv refuses to create a handle unless LC_NUMERIC is "C" (client.h), and GTK
         // has set the locale from the environment by now.
         unsafe {
@@ -46,6 +49,10 @@ impl Player {
         }
         let mpv = Mpv::with_initializer(|init| {
             init.set_property("vo", "libmpv")?;
+            if mpv_config_dir.join("mpv.conf").is_file() {
+                init.set_property("config-dir", mpv_config_dir.to_string_lossy().as_ref())?;
+                init.set_property("config", "yes")?;
+            }
             Ok(())
         })
         .map_err(|e| format!("mpv init: {e}"))?;
@@ -194,6 +201,7 @@ mod tests {
     fn video_extensions() {
         assert!(is_video_path(Path::new("/a/clip.MP4")));
         assert!(is_video_path(Path::new("x.webm")));
+        assert!(is_video_path(Path::new("/music/song.MP3")));
         assert!(!is_video_path(Path::new("x.png")));
         assert!(!is_video_path(Path::new("mp4")));
     }

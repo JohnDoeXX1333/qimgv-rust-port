@@ -106,7 +106,14 @@ fn main() -> glib::ExitCode {
     // Test hook: GUI tests run under a separate app id so a compositor rule can route only
     // test windows (dialogs included) to an off-screen workspace.
     let app_id = std::env::var("QIMGV_RS_APP_ID").unwrap_or_else(|_| "io.github.qimgv_rs.QimgvRs".into());
-    let app = gtk::Application::builder().application_id(app_id).build();
+    // NON_UNIQUE: every launch is its own process with its own window, as in upstream
+    // qimgv. A unique app forwards a second launch to the first process as a bare
+    // `activate`, which drops the new path and reopens the first file; it also keeps
+    // closed windows' leaked mpv players alive inside that one long-lived process.
+    let app = gtk::Application::builder()
+        .application_id(app_id)
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
     app.connect_activate(move |app| build_window(app, path.clone(), &config));
     app.run_with_args::<&str>(&[])
 }
@@ -378,6 +385,16 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) 
     }
 
     controls::install(&ui);
+
+    // The mpv handle outlives the window (it is leaked per process), so stop playback
+    // here: no audio may continue between the close and the process exit.
+    let close_ui = Rc::downgrade(&ui);
+    window.connect_close_request(move |_| {
+        if let Some(ui) = close_ui.upgrade() {
+            video::stop(&ui);
+        }
+        glib::Propagation::Proceed
+    });
 
     let focus_canvas = canvas.clone();
     window.connect_map(move |window| {
