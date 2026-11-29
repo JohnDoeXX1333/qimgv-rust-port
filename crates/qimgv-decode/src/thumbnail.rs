@@ -12,12 +12,15 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 use md5::{Digest, Md5};
 use qimgv_core::{DecodedImage, ImageDecoder};
 
 use crate::scale::scale_level;
+
+static TEMP_FRAME_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// One generated or cached thumbnail.
 #[derive(Debug, Clone)]
@@ -134,16 +137,25 @@ impl ThumbnailCache {
     }
 }
 
-/// `createVideoThumbnail`: one frame at 30% through `mpv --o=<png>`, as upstream does with
-/// `mpvBinary`.
-fn video_frame(mpv: &Path, path: &Path) -> Result<DecodedImage, String> {
+/// Extracts one frame through `mpv --o=<png>` at `start` (`30%` for videos, `0` for audio
+/// cover art). Uses a per-call temp file so concurrent thumbnailer threads never collide.
+fn extract_frame(mpv: &Path, path: &Path, start: &str) -> Result<DecodedImage, String> {
+    let seq = TEMP_FRAME_SEQ.fetch_add(1, Ordering::Relaxed);
     let out = std::env::temp_dir().join(format!(
-        "qimgv-rs-frame-{}-{}.png",
+        "qimgv-rs-frame-{}-{seq}-{}.png",
         std::process::id(),
         cache_key(path, 0, false)
     ));
     let mut child = std::process::Command::new(mpv)
-        .args(["--start=30%", "--frames=1", "--aid=no", "--sid=no", "--no-config", "--load-scripts=no", "--no-terminal"])
+        .args([
+            &format!("--start={start}"),
+            "--frames=1",
+            "--aid=no",
+            "--sid=no",
+            "--no-config",
+            "--load-scripts=no",
+            "--no-terminal",
+        ])
         .arg(format!("--o={}", out.display()))
         .arg(path)
         .stdin(std::process::Stdio::null())
@@ -167,7 +179,74 @@ fn video_frame(mpv: &Path, path: &Path) -> Result<DecodedImage, String> {
     DecodedImage::from_rgba(rgba.width(), rgba.height(), rgba.into_raw()).ok_or_else(|| "empty frame".to_owned())
 }
 
-/// `ThumbnailerRunnable::generate`. Videos need the mpv binary (`Settings::mpvBinary`).
+/// `createVideoThumbnail`: one frame at 30% through `mpv --o=<png>`, as upstream does with
+/// `mpvBinary`.
+fn video_frame(mpv: &Path, path: &Path) -> Result<DecodedImage, String> {
+    extract_frame(mpv, path, "30%")
+}
+
+/// Extracts embedded cover art (attached picture at timestamp 0) from an audio file.
+pub fn audio_cover_art(mpv: &Path, path: &Path) -> Result<DecodedImage, String> {
+    extract_frame(mpv, path, "0")
+}
+
+/// Clean geometric vinyl/disc placeholder thumbnail for audio files without embedded cover art.
+fn audio_placeholder(size: u32) -> DecodedImage {
+    let edge = size.max(16);
+    let mut rgba = vec![0u8; (edge * edge * 4) as usize];
+    let half = (edge as f32 - 1.0) * 0.5;
+    let outer_r = edge as f32 * 0.34;
+    let groove_r = edge as f32 * 0.23;
+    let inner_r = edge as f32 * 0.11;
+    let hole_r = edge as f32 * 0.04;
+    for y in 0..edge {
+        for x in 0..edge {
+            let dx = x as f32 - half;
+            let dy = y as f32 - half;
+            let dist = (dx * dx + dy * dy).sqrt();
+            // Subtle dark slate tile base
+            let (mut r, mut g, mut b) = (28.0f32, 26.0f32, 30.0f32);
+            // Soft outer disc
+            let disc = (outer_r + 0.75 - dist).clamp(0.0, 1.0);
+            if disc > 0.0 {
+                r += 18.0 * disc;
+                g += 17.0 * disc;
+                b += 20.0 * disc;
+            }
+            // Subtle groove ring
+            let groove = (1.2 - (dist - groove_r).abs()).clamp(0.0, 1.0);
+            if groove > 0.0 {
+                r += 24.0 * groove;
+                g += 22.0 * groove;
+                b += 24.0 * groove;
+            }
+            // Inner label ring
+            let label = (inner_r + 0.75 - dist).clamp(0.0, 1.0);
+            if label > 0.0 {
+                r += 54.0 * label;
+                g += 48.0 * label;
+                b += 42.0 * label;
+            }
+            // Center spindle hole
+            let hole = (hole_r + 0.75 - dist).clamp(0.0, 1.0);
+            if hole > 0.0 {
+                r = r * (1.0 - hole) + 24.0 * hole;
+                g = g * (1.0 - hole) + 22.0 * hole;
+                b = b * (1.0 - hole) + 26.0 * hole;
+            }
+            let idx = ((y * edge + x) * 4) as usize;
+            rgba[idx] = r.round().clamp(0.0, 255.0) as u8;
+            rgba[idx + 1] = g.round().clamp(0.0, 255.0) as u8;
+            rgba[idx + 2] = b.round().clamp(0.0, 255.0) as u8;
+            rgba[idx + 3] = 255;
+        }
+    }
+    DecodedImage::from_rgba(edge, edge, rgba).expect("placeholder dimensions match")
+}
+
+/// `ThumbnailerRunnable::generate`. Videos and audio cover art need the mpv binary
+/// (`Settings::mpvBinary`); audio without cover art returns a clean placeholder instead of
+/// an error tile.
 pub fn thumbnail(
     path: &Path,
     size: u32,
@@ -185,6 +264,38 @@ pub fn thumbnail(
             let suffix = text.get("label").cloned().unwrap_or_default();
             return Ok(Thumbnail { image, original_width: ow, original_height: oh, label: format!("{ow}x{oh}{suffix}") });
         }
+    }
+    if qimgv_core::is_audio_path(path) {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_uppercase)
+            .unwrap_or_else(|| "AUDIO".to_owned());
+        if let Some(full) = mpv.and_then(|m| audio_cover_art(m, path).ok()) {
+            let (ow, oh) = (full.width(), full.height());
+            let image = fit(&full, size, crop);
+            let suffix = format!(" [{ext}]");
+            if let Some(cache) = cache {
+                if ow > size || oh > size {
+                    let text = vec![
+                        ("originalWidth", ow.to_string()),
+                        ("originalHeight", oh.to_string()),
+                        ("lastModified", modified.to_string()),
+                        ("label", suffix.clone()),
+                    ];
+                    if let Err(error) = cache.write(&key, &image, &text) {
+                        eprintln!("thumbnail cache write failed for {}: {error}", path.display());
+                    }
+                }
+            }
+            return Ok(Thumbnail { image, original_width: ow, original_height: oh, label: format!("{ow}x{oh}{suffix}") });
+        }
+        return Ok(Thumbnail {
+            image: audio_placeholder(size),
+            original_width: 0,
+            original_height: 0,
+            label: ext,
+        });
     }
     let video = qimgv_core::is_video_path(path);
     let full = if video {
@@ -320,6 +431,18 @@ mod tests {
         let cache = ThumbnailCache::new(dir.clone());
         fs::write(dir.join("abc.png"), b"").unwrap();
         assert!(cache.read("abc").is_none());
+    }
+
+    #[test]
+    fn audio_without_cover_art_uses_placeholder_and_not_error() {
+        let dir = tmp("audio");
+        let track = dir.join("song.mp3");
+        fs::write(&track, b"no cover art").unwrap();
+        let cache = ThumbnailCache::new(dir.join("thumbnails"));
+        let t = thumbnail(&track, 100, false, Some(&cache), 1 << 30, None).unwrap();
+        assert_eq!((t.image.width(), t.image.height()), (100, 100));
+        assert_eq!(t.label, "MP3");
+        assert!(cache.read(&cache_key(&track, 100, false)).is_none());
     }
 }
 

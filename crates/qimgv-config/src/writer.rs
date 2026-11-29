@@ -78,17 +78,30 @@ pub fn backup_path(path: &Path) -> PathBuf {
 
 /// Replaces or adds `[General]` keys in `text`; other lines are unchanged.
 pub fn update_general(text: &str, changes: &[(&str, Value)]) -> String {
-    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    String::from_utf8(update_general_bytes(text.as_bytes(), changes))
+        .expect("UTF-8 input produces UTF-8 output")
+}
+
+/// Byte-preserving variant of [`update_general`]: leaves non-UTF-8 lines (such as Qt
+/// `@Variant(...)` blobs in `[Scripts]`) untouched byte-for-byte.
+pub fn update_general_bytes(raw: &[u8], changes: &[(&str, Value)]) -> Vec<u8> {
+    let trailing_newline = raw.ends_with(b"\n");
+    let body = raw.strip_suffix(b"\n").unwrap_or(raw);
+    let mut lines: Vec<Vec<u8>> = if body.is_empty() {
+        Vec::new()
+    } else {
+        body.split(|&b| b == b'\n').map(|l| l.to_vec()).collect()
+    };
     let mut section_start = None;
     let mut section_end = lines.len();
     for (i, line) in lines.iter().enumerate() {
-        let t = line.trim();
-        if t.starts_with('[') {
+        let trimmed = trim_ascii_bytes(line);
+        if trimmed.starts_with(b"[") {
             if section_start.is_some() {
                 section_end = i;
                 break;
             }
-            if t.eq_ignore_ascii_case("[general]") {
+            if trimmed.eq_ignore_ascii_case(b"[general]") {
                 section_start = Some(i);
             }
         }
@@ -96,22 +109,25 @@ pub fn update_general(text: &str, changes: &[(&str, Value)]) -> String {
     let start = match section_start {
         Some(s) => s,
         None => {
-            lines.insert(0, "[General]".to_owned());
+            lines.insert(0, b"[General]".to_vec());
             section_end = 1;
             0
         }
     };
     for (key, value) in changes {
-        let new_line = format!("{key}={}", value.to_ini());
+        let new_line = format!("{key}={}", value.to_ini()).into_bytes();
         let existing = (start + 1..section_end).find(|&i| {
-            lines[i].split_once('=').is_some_and(|(k, _)| k.trim() == *key)
+            lines[i]
+                .iter()
+                .position(|&b| b == b'=')
+                .is_some_and(|eq| trim_ascii_bytes(&lines[i][..eq]) == key.as_bytes())
         });
         match existing {
             Some(i) => lines[i] = new_line,
             None => {
                 // Keep the blank line that separates sections after the new key.
                 let mut at = section_end;
-                while at > start + 1 && lines[at - 1].trim().is_empty() {
+                while at > start + 1 && trim_ascii_bytes(&lines[at - 1]).is_empty() {
                     at -= 1;
                 }
                 lines.insert(at, new_line);
@@ -119,26 +135,57 @@ pub fn update_general(text: &str, changes: &[(&str, Value)]) -> String {
             }
         }
     }
-    let mut out = lines.join("\n");
-    if text.ends_with('\n') {
-        out.push('\n');
+    let mut out = lines.join(&b'\n');
+    if trailing_newline || raw.is_empty() {
+        out.push(b'\n');
     }
     out
 }
 
+fn trim_ascii_bytes(mut s: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = s.split_first() {
+        if first.is_ascii_whitespace() {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = s.split_last() {
+        if last.is_ascii_whitespace() {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    s
+}
+
 /// Writes `changes` into `path` if its modification time still equals `read_at`.
-pub fn write_general(path: &Path, changes: &[(&str, Value)], read_at: Option<SystemTime>) -> Result<(), WriteError> {
+/// Returns the new modification time on disk so callers can allow subsequent saves in the
+/// same session.
+pub fn write_general(
+    path: &Path,
+    changes: &[(&str, Value)],
+    read_at: Option<SystemTime>,
+) -> Result<Option<SystemTime>, WriteError> {
     if modified(path) != read_at {
         return Err(WriteError::ChangedOnDisk);
     }
-    let text = fs::read_to_string(path).unwrap_or_default();
+    let raw = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(WriteError::Io(e)),
+    };
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
     if path.exists() {
         fs::copy(path, backup_path(path))?;
     }
     let tmp = path.with_extension("conf.tmp-qimgv-rs");
-    fs::write(&tmp, update_general(&text, changes))?;
+    fs::write(&tmp, update_general_bytes(&raw, changes))?;
     fs::rename(&tmp, path)?;
-    Ok(())
+    Ok(modified(path))
 }
 
 #[cfg(test)]
@@ -173,13 +220,25 @@ mod tests {
         let path = dir.join("qimgv.conf");
         fs::write(&path, CONF).unwrap();
         let stamp = modified(&path);
-        write_general(&path, &[("JPEGSaveQuality", Value::Int(80))], stamp).unwrap();
+        let new_stamp = write_general(&path, &[("JPEGSaveQuality", Value::Int(80))], stamp).unwrap();
         let ini = crate::IniFile::parse(&fs::read(&path).unwrap());
         assert_eq!(ini.int_or("JPEGSaveQuality", 0), 80);
         assert_eq!(ini.string_list("Controls/shortcuts"), ["zoomIn=+", "exit=Alt+X"]);
         assert_eq!(fs::read_to_string(backup_path(&path)).unwrap(), CONF);
+        // Second save using the returned mtime succeeds.
+        write_general(&path, &[("JPEGSaveQuality", Value::Int(85))], new_stamp).unwrap();
+        let ini = crate::IniFile::parse(&fs::read(&path).unwrap());
+        assert_eq!(ini.int_or("JPEGSaveQuality", 0), 85);
         // A stale timestamp means another writer touched the file: refuse.
         let stale = Some(SystemTime::UNIX_EPOCH);
         assert!(matches!(write_general(&path, &[("x", Value::Int(1))], stale), Err(WriteError::ChangedOnDisk)));
+    }
+
+    #[test]
+    fn preserves_non_utf8_variant_bytes() {
+        let raw = b"[General]\nblurBackground=true\n\n[Scripts]\nscript\\1\\value=@Variant(\x00\x00\x00\x7f\xff\xfe)\n";
+        let out = update_general_bytes(raw, &[("blurBackground", Value::Bool(false))]);
+        assert!(out.starts_with(b"[General]\nblurBackground=false\n"));
+        assert!(out.ends_with(b"[Scripts]\nscript\\1\\value=@Variant(\x00\x00\x00\x7f\xff\xfe)\n"));
     }
 }

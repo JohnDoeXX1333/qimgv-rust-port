@@ -60,6 +60,8 @@ fn pages(s: &Settings) -> Vec<(&'static str, Vec<Field>)> {
             f("focusPointIn1to1Mode", "1:1 focus point", Kind::Choice(&["Top", "Center", "Cursor"], s.focus_point_in_1to1_mode)),
             f("imageScrolling", "Scroll image with", Kind::Choice(&["Nothing", "Trackpad", "Trackpad and wheel"], s.image_scrolling)),
             f("drawTransparencyGrid", "Transparency grid", Kind::Bool(s.draw_transparency_grid)),
+            f("backgroundOpacity", "Window background opacity", Kind::Float(s.background_opacity, 0.1, 1.0, 0.05)),
+            f("blurBackground", "Blur window background", Kind::Bool(s.blur_background)),
             f("cursorAutohiding", "Hide the cursor when idle", Kind::Bool(s.cursor_autohiding)),
             f("zoomIndicatorMode", "Zoom indicator", Kind::Choice(&["Off", "On", "Auto"], s.zoom_indicator_mode)),
             f("infoBarFullscreen", "Info bar in fullscreen", Kind::Bool(s.info_bar_fullscreen)),
@@ -156,7 +158,10 @@ pub fn open(ui: &Rc<Ui>) {
         .build();
     let notebook = gtk::Notebook::new();
     let mut controls = Vec::new();
-    for (title, fields) in pages(&ui.settings) {
+    let current_settings = qimgv_config::Config::load(&ui.config_dir)
+        .map(|c| c.settings)
+        .unwrap_or_else(|_| ui.settings.clone());
+    for (title, fields) in pages(&current_settings) {
         let grid = gtk::Grid::builder().row_spacing(8).column_spacing(24).margin_top(12).margin_bottom(12).margin_start(16).margin_end(16).build();
         for (row, field) in fields.into_iter().enumerate() {
             let label = gtk::Label::new(Some(field.label));
@@ -212,6 +217,17 @@ pub fn open(ui: &Rc<Ui>) {
 
     let w = window.clone();
     close.connect_clicked(move |_| w.close());
+    let esc = gtk::EventControllerKey::new();
+    let esc_w = window.clone();
+    esc.connect_key_pressed(move |_, key, _, _| {
+        if key == gtk::gdk::Key::Escape {
+            esc_w.close();
+            gtk::glib::Propagation::Stop
+        } else {
+            gtk::glib::Propagation::Proceed
+        }
+    });
+    window.add_controller(esc);
     let (ui_save, w) = (ui.clone(), window.clone());
     save.connect_clicked(move |_| {
         let changes: Vec<(&str, Value)> = controls
@@ -225,8 +241,9 @@ pub fn open(ui: &Rc<Ui>) {
             return;
         }
         let path = ui_save.config_dir.join("qimgv.conf");
-        match writer::write_general(&path, &changes, ui_save.config_read_at) {
-            Ok(()) => {
+        match writer::write_general(&path, &changes, ui_save.config_read_at.get()) {
+            Ok(new_mtime) => {
+                ui_save.config_read_at.set(new_mtime);
                 eprintln!("settings saved: {}", changes.iter().map(|(k, v)| format!("{k}={}", v.to_ini())).collect::<Vec<_>>().join(" "));
                 crate::edits::show_message(&ui_save, "Settings saved; restart to apply");
                 w.close();

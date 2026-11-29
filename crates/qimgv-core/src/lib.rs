@@ -186,15 +186,29 @@ impl fmt::Display for DirectoryError {
 impl std::error::Error for DirectoryError {}
 
 /// Video file extensions upstream plays (`Settings::fillVideoFormats`, `upstream/qimgv/
-/// settings.cpp:279-288`), plus `mp3`: audio plays through the same mpv player, which
-/// shows embedded cover art when the file has it.
+/// settings.cpp:279-288`).
 pub const VIDEO_EXTENSIONS: &[&str] =
-    &["webm", "mp4", "m4v", "mpg", "mpeg", "mkv", "wmv", "avi", "mov", "flv", "mp3"];
+    &["webm", "mp4", "m4v", "mpg", "mpeg", "mkv", "wmv", "avi", "mov", "flv"];
+
+/// Audio file extensions played through the same mpv backend, with cover-art display and
+/// audio-specific thumbnails (no `--start=30%` video seek or `[v]` tag).
+pub const AUDIO_EXTENSIONS: &[&str] = &["mp3", "flac", "ogg", "opus", "m4a", "wav"];
 
 pub fn is_video_path(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| VIDEO_EXTENSIONS.iter().any(|v| v.eq_ignore_ascii_case(e)))
+}
+
+pub fn is_audio_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| AUDIO_EXTENSIONS.iter().any(|a| a.eq_ignore_ascii_case(e)))
+}
+
+/// True for any video or audio file handled by the mpv player.
+pub fn is_media_path(path: &Path) -> bool {
+    is_video_path(path) || is_audio_path(path)
 }
 
 /// Still and animated image extensions the decoders accept (M7).

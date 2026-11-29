@@ -173,7 +173,15 @@ fn parse_args() -> Result<(Command, Option<PathBuf>), String> {
 }
 
 fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) {
-    theme::install(&config.theme, config.settings.use_system_color_scheme);
+    let settings = &config.settings;
+    let theme_provider = theme::ThemeProvider::install(
+        &config.theme,
+        theme::ThemeOptions {
+            use_system: settings.use_system_color_scheme,
+            background_opacity: settings.background_opacity,
+            blur_background: settings.blur_background,
+        },
+    );
 
     let window = gtk::ApplicationWindow::builder()
         .application(app)
@@ -183,7 +191,6 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) 
         .build();
     window.add_css_class("qimgv");
 
-    let settings = &config.settings;
     let canvas = ImageCanvas::new(
         ViewSettings::from_settings(settings),
         settings.scaling_filter,
@@ -325,7 +332,9 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) 
         settings: settings.clone(),
         write_config: WRITE_CONFIG.with(|w| w.get()),
         config_dir: config.dir.clone(),
-        config_read_at: config.read_at,
+        config_read_at: std::cell::Cell::new(config.read_at),
+        theme: theme_provider,
+        theme_watcher: RefCell::new(None),
         scripts: qimgv_config::scripts::scripts(&config.settings_ini),
         folder_end_action: settings.folder_end_action,
         loop_slideshow: settings.loop_slideshow,
@@ -340,6 +349,7 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) 
     edits::connect_save_overlay(&ui);
     crop::connect(&ui);
     video::connect(&ui);
+    theme::watch(&ui);
     menu::build(&ui);
     overlay.add_overlay(&ui.menu);
     let activate_ui = Rc::downgrade(&ui);
@@ -547,7 +557,7 @@ fn open_index(ui: &Rc<Ui>, index: u32, from_folder: bool) {
 
 /// Shows the current file synchronously (startup, as upstream's first load).
 pub(crate) fn load_current_sync(ui: &Rc<Ui>) {
-    if ui.state.borrow().current_path().is_some_and(|p| qimgv_core::is_video_path(&p)) {
+    if ui.state.borrow().current_path().is_some_and(|p| qimgv_core::is_media_path(&p)) {
         return;
     }
     let result = ui.state.borrow_mut().reload_current();
@@ -569,13 +579,14 @@ pub(crate) fn load_current(ui: &Rc<Ui>) {
     let Some(path) = path else {
         return;
     };
-    if qimgv_core::is_video_path(&path) {
+    if qimgv_core::is_media_path(&path) {
         {
             let mut state = ui.state.borrow_mut();
             state.original = None;
             state.edited = None;
         }
         movie::stop(ui);
+        ui.canvas.clear();
         video::play(ui, &path);
         info::update(ui);
         if let Some(index) = ui.state.borrow().model.as_ref().and_then(|m| m.index()) {
@@ -600,12 +611,12 @@ pub(crate) fn load_current(ui: &Rc<Ui>) {
     preload_neighbors(ui);
 }
 
-/// `usePreloader`: decode next and previous (videos excluded), unload the rest, log the
-/// resident set.
+/// `usePreloader`: decode next and previous (video and audio excluded), unload the rest,
+/// log the resident set.
 fn preload_neighbors(ui: &Rc<Ui>) {
     if ui.use_preloader {
         let neighbors = ui.state.borrow().neighbors();
-        for neighbor in neighbors.into_iter().filter(|p| !qimgv_core::is_video_path(p)) {
+        for neighbor in neighbors.into_iter().filter(|p| !qimgv_core::is_media_path(p)) {
             decode_async(ui, neighbor, false);
         }
     }

@@ -191,7 +191,7 @@ pub fn remove(ui: &Rc<Ui>, trash: bool) {
         let ui = ui.clone();
         let path = path.clone();
         move || {
-            if qimgv_core::is_video_path(&path) {
+            if qimgv_core::is_media_path(&path) {
                 crate::video::stop(&ui);
             }
             let result = if trash { ops::move_to_trash(&path) } else { ops::remove_file(&path) };
@@ -364,7 +364,7 @@ pub fn set_wallpaper(ui: &Ui) {
     let Some(path) = ui.state.borrow().current_path() else {
         return;
     };
-    if qimgv_core::is_video_path(&path) {
+    if qimgv_core::is_media_path(&path) {
         crate::edits::show_message(ui, "Set wallpaper: file not supported");
         return;
     }

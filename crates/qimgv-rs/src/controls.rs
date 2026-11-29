@@ -57,7 +57,9 @@ pub struct Ui {
     pub settings: qimgv_config::Settings,
     pub write_config: bool,
     pub config_dir: std::path::PathBuf,
-    pub config_read_at: Option<std::time::SystemTime>,
+    pub config_read_at: Cell<Option<std::time::SystemTime>>,
+    pub theme: crate::theme::ThemeProvider,
+    pub theme_watcher: RefCell<Option<notify::RecommendedWatcher>>,
     pub scripts: Vec<qimgv_config::scripts::Script>,
     pub transfer: crate::fileops::TransferOverlay,
     pub confirm_trash: bool,
@@ -125,6 +127,9 @@ fn install_scroll(ui: &Rc<Ui>) {
     scroll.connect_scroll(move |controller, dx, dy| {
         let state = controller.current_event_state();
         let ui = &scroll_ui;
+        if ui.video.is_controls_hovered() || crate::folder_mode(ui) {
+            return glib::Propagation::Proceed;
+        }
         let canvas = &ui.canvas;
         // Wheel with the right button held zooms at the cursor.
         if state.contains(gdk::ModifierType::BUTTON3_MASK) {
@@ -166,27 +171,38 @@ fn install_scroll(ui: &Rc<Ui>) {
     ui.window.add_controller(scroll);
 }
 
+fn point_inside(widget: &impl IsA<gtk::Widget>, window: &gtk::ApplicationWindow, x: f64, y: f64) -> bool {
+    widget.is_visible()
+        && widget
+            .compute_bounds(window)
+            .is_some_and(|b| b.contains_point(&gtk::graphene::Point::new(x as f32, y as f32)))
+}
+
 fn install_clicks(ui: &Rc<Ui>) {
     let click = gtk::GestureClick::new();
     click.set_button(0);
     let press_ui = ui.clone();
     click.connect_pressed(move |gesture, n_press, x, y| {
         // A click outside the open context menu closes it, as a popup would.
-        if crate::menu::is_open(&press_ui) {
-            let inside = press_ui
-                .menu
-                .compute_bounds(&press_ui.window)
-                .is_some_and(|b| b.contains_point(&gtk::graphene::Point::new(x as f32, y as f32)));
-            if !inside {
-                crate::menu::hide(&press_ui);
-                gesture.set_state(gtk::EventSequenceState::Claimed);
-                return;
-            }
+        if crate::menu::is_open(&press_ui) && !point_inside(&press_ui.menu, &press_ui.window, x, y) {
+            crate::menu::hide(&press_ui);
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            return;
+        }
+        // Let interactive overlay controls (media bar, save bar) handle their own clicks.
+        if point_inside(&press_ui.video.controls, &press_ui.window, x, y)
+            || point_inside(&press_ui.save_overlay, &press_ui.window, x, y)
+        {
+            return;
         }
         if gesture.current_button() == 3 {
             press_ui.right_button_consumed.set(false);
         }
-        // A single left click on a playing video pauses it and is consumed; double clicks
+        // In folder view, left clicks select/activate thumbnails rather than running viewer shortcuts.
+        if crate::folder_mode(&press_ui) && gesture.current_button() == 1 {
+            return;
+        }
+        // A single left click on a playing video/audio toggles pause and is consumed; double clicks
         // still reach the shortcut registry (VideoPlayerMpv::mousePressEvent).
         if gesture.current_button() == 1 && n_press == 1 && press_ui.video.is_active() {
             crate::video::click(&press_ui);
@@ -199,7 +215,12 @@ fn install_clicks(ui: &Rc<Ui>) {
         }
     });
     let release_ui = ui.clone();
-    click.connect_released(move |gesture, _, _, _| {
+    click.connect_released(move |gesture, _, x, y| {
+        if point_inside(&release_ui.video.controls, &release_ui.window, x, y)
+            || point_inside(&release_ui.save_overlay, &release_ui.window, x, y)
+        {
+            return;
+        }
         let button = gesture.current_button();
         if button == 3 && release_ui.right_button_consumed.replace(false) {
             return;

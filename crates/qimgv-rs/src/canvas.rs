@@ -306,6 +306,21 @@ impl ImageCanvas {
         self.request_scaling();
     }
 
+    /// Clears the displayed image (e.g. when switching to audio/video playback or an empty folder).
+    pub fn clear(&self) {
+        let imp = self.imp();
+        self.stop_animation();
+        *imp.texture.borrow_mut() = None;
+        *imp.scaled.borrow_mut() = None;
+        *imp.source.borrow_mut() = None;
+        imp.pending.set(None);
+        imp.generation.set(imp.generation.get() + 1);
+        if let Some(view) = imp.view.borrow_mut().as_mut() {
+            view.close_image();
+        }
+        self.queue_draw();
+    }
+
     /// Debounced `requestScaling` (`scaleTimer`, 80 ms).
     fn schedule_scaling(&self) {
         let imp = self.imp();
