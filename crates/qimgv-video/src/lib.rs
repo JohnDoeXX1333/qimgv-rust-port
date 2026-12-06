@@ -1,8 +1,10 @@
 //! Lane D, milestone M5: video playback through libmpv's OpenGL render API.
 //!
 //! Ports `MpvWidget` and `VideoPlayerMpv` (`upstream/plugins/player_mpv/src/`): mpv runs with
-//! `vo=libmpv`, `hwdec=auto` and `loop-file=inf`, renders into the caller's GL framebuffer,
-//! seeks by 10 seconds, steps frames and changes volume in steps of 5.
+//! `vo=libmpv`, `loop-file=inf`, and low-VRAM defaults (`hwdec=no` to avoid a ~400–700 MiB
+//! NVIDIA CUDA/NVDEC context, `fbo-format=rgba8`, bilinear scalers, no PBO pool — all
+//! overridable via `<config>/mpv/mpv.conf` or `QIMGV_RS_DEBUG_HWDEC`). Renders into the
+//! caller's GL framebuffer, seeks by 10 seconds, steps frames, and changes volume in steps of 5.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -86,18 +88,19 @@ pub enum PlayerEvent {
 }
 
 pub struct Player {
-    mpv: &'static Mpv,
+    // Dropped before `mpv` (explicitly in `free_gl` and `Drop`) so `RenderContext<'static>`
+    // never outlives the heap-allocated `Mpv` it borrows from.
     render: Option<RenderContext<'static>>,
+    mpv: *mut Mpv,
 }
 
 impl Player {
-    /// `MpvWidget::MpvWidget`. The handle lives for the rest of the process, as upstream's
-    /// single player does; the render context borrows it.
+    /// `MpvWidget::MpvWidget`. Owns both the `Mpv` handle and its OpenGL `RenderContext`
+    /// and destroys them cleanly on [`Self::free_gl`] / [`Drop`] (no leaked process handle).
     ///
     /// `mpv_config_dir` is `<config>/mpv`. As in the user's qimgv patch, mpv reads that
     /// directory (`mpv.conf`, `scripts/`, `script-opts/`) only when it holds an `mpv.conf`.
-    /// Options explicitly set in `mpv.conf` take precedence over qimgv's defaults for
-    /// `hwdec`, `loop-file`, `keep-open`, `mute` and `volume`.
+    /// Options explicitly set in `mpv.conf` take precedence over qimgv's defaults.
     pub fn new(muted: bool, volume: i64, mpv_config_dir: &Path) -> Result<Self, String> {
         // libmpv refuses to create a handle unless LC_NUMERIC is "C" (client.h), and GTK
         // has set the locale from the environment by now.
@@ -116,14 +119,49 @@ impl Player {
             Ok(())
         })
         .map_err(|e| format!("mpv init: {e}"))?;
-        let mpv: &'static Mpv = Box::leak(Box::new(mpv));
+        let mpv_ptr = Box::into_raw(Box::new(mpv));
+        let mut player = Self { render: None, mpv: mpv_ptr };
+        if let Err(err) = player.configure(muted, volume, &conf_opts) {
+            drop(player);
+            return Err(err);
+        }
+        Ok(player)
+    }
+
+    fn mpv(&self) -> &Mpv {
+        debug_assert!(!self.mpv.is_null());
+        unsafe { &*self.mpv }
+    }
+
+    fn configure(&mut self, muted: bool, volume: i64, conf_opts: &HashMap<String, String>) -> Result<(), String> {
+        let mpv = self.mpv();
         let set = |name: &str, value: &str| {
             mpv.set_property(name, value).map_err(|e| format!("mpv {name}: {e}"))
         };
+        // Default to CPU decoding (`hwdec=no`): on NVIDIA Linux drivers, `hwdec=auto`
+        // initializes a CUDA/NVDEC context that alone consumes ~400-700 MiB of VRAM on 4K
+        // VP9/HEVC clips. Users can still opt in via `hwdec=auto` in `mpv.conf` or
+        // `QIMGV_RS_DEBUG_HWDEC=auto`.
         if let Ok(debug_hwdec) = std::env::var("QIMGV_RS_DEBUG_HWDEC") {
             set("hwdec", &debug_hwdec)?;
         } else if !conf_opts.contains_key("hwdec") {
-            set("hwdec", "auto")?;
+            set("hwdec", "no")?;
+        }
+        // Low-VRAM OpenGL/cache defaults (best-effort so future mpv option renames never
+        // break startup; always overridable in `mpv.conf`).
+        for (key, value) in [
+            ("fbo-format", "rgba8"),
+            ("scale", "bilinear"),
+            ("dscale", "bilinear"),
+            ("cscale", "bilinear"),
+            ("opengl-pbo", "no"),
+            ("vd-lavc-dr", "no"),
+            ("demuxer-max-bytes", "32MiB"),
+            ("demuxer-max-back-bytes", "16MiB"),
+        ] {
+            if !conf_opts.contains_key(key) {
+                let _ = mpv.set_property(key, value);
+            }
         }
         if std::env::var_os("QIMGV_RS_DEBUG_MPV").is_some() {
             set("terminal", "yes")?;
@@ -156,7 +194,7 @@ impl Player {
             mpv.observe_property(name, format, id as u64)
                 .map_err(|e| format!("mpv observe {name}: {e}"))?;
         }
-        Ok(Self { mpv, render: None })
+        Ok(())
     }
 
     /// `MpvWidget::initializeGL`: must run with the target GL context current.
@@ -165,8 +203,10 @@ impl Player {
         if self.render.is_some() {
             return Ok(());
         }
-        let mut render = self
-            .mpv
+        // Safety: `self.mpv` is heap-allocated at a stable address and `self.render` is
+        // always dropped before `self.mpv` in `free_gl` and `Drop`.
+        let mpv_ref: &'static Mpv = unsafe { &*self.mpv };
+        let mut render = mpv_ref
             .create_render_context([
                 RenderParam::ApiType(RenderParamApiType::OpenGl),
                 RenderParam::InitParams(OpenGLInitParams { get_proc_address, ctx: loader }),
@@ -175,6 +215,17 @@ impl Player {
         render.set_update_callback(on_update);
         self.render = Some(render);
         Ok(())
+    }
+
+    /// Destroys the OpenGL render context and releases all mpv GL FBOs/textures.
+    /// Must be called with the target GL context current.
+    pub fn free_gl(&mut self) {
+        if let Some(mut render) = self.render.take() {
+            // Replace with a no-op before dropping: libmpv2's `Drop` frees the closure
+            // right before calling `mpv_render_context_free`.
+            render.set_update_callback(|| {});
+            drop(render);
+        }
     }
 
     pub fn has_gl(&self) -> bool {
@@ -194,9 +245,9 @@ impl Player {
     }
 
     pub fn load(&self, path: &Path) -> Result<(), String> {
-        let _ = self.mpv.set_property("vid", "auto");
+        let _ = self.mpv().set_property("vid", "auto");
         let path = path.to_string_lossy();
-        self.mpv.command("loadfile", &[&path]).map_err(|e| format!("mpv loadfile: {e}"))?;
+        self.mpv().command("loadfile", &[&path]).map_err(|e| format!("mpv loadfile: {e}"))?;
         self.set_paused(false);
         Ok(())
     }
@@ -204,29 +255,29 @@ impl Player {
     /// Loads an audio file with video output disabled (`vid=no`), so playback starts
     /// immediately without needing an OpenGL render context while the viewer draws cover art.
     pub fn load_audio(&self, path: &Path) -> Result<(), String> {
-        let _ = self.mpv.set_property("vid", "no");
+        let _ = self.mpv().set_property("vid", "no");
         let path = path.to_string_lossy();
-        self.mpv.command("loadfile", &[&path]).map_err(|e| format!("mpv loadfile: {e}"))?;
+        self.mpv().command("loadfile", &[&path]).map_err(|e| format!("mpv loadfile: {e}"))?;
         self.set_paused(false);
         Ok(())
     }
 
     /// Updates mpv's letterbox background color live (e.g. when `theme.conf`/`mpv.conf` reloads).
     pub fn set_background_color(&self, color: &str) {
-        let _ = self.mpv.set_property("background", "color");
-        let _ = self.mpv.set_property("background-color", color);
+        let _ = self.mpv().set_property("background", "color");
+        let _ = self.mpv().set_property("background-color", color);
     }
 
     pub fn stop(&self) {
-        let _ = self.mpv.command("stop", &[]);
+        let _ = self.mpv().command("stop", &[]);
     }
 
     pub fn set_paused(&self, paused: bool) {
-        let _ = self.mpv.set_property("pause", paused);
+        let _ = self.mpv().set_property("pause", paused);
     }
 
     pub fn paused(&self) -> bool {
-        self.mpv.get_property::<bool>("pause").unwrap_or(false)
+        self.mpv().get_property::<bool>("pause").unwrap_or(false)
     }
 
     /// `pauseResume`.
@@ -236,23 +287,23 @@ impl Player {
 
     /// `seekRelative(seconds)`.
     pub fn seek_relative(&self, seconds: i64) {
-        let _ = self.mpv.command("seek", &[&seconds.to_string(), "relative"]);
+        let _ = self.mpv().command("seek", &[&seconds.to_string(), "relative"]);
     }
 
     pub fn seek_absolute(&self, seconds: f64) {
-        let _ = self.mpv.command("seek", &[&format!("{seconds:.3}"), "absolute"]);
+        let _ = self.mpv().command("seek", &[&format!("{seconds:.3}"), "absolute"]);
     }
 
     pub fn frame_step(&self, back: bool) {
-        let _ = self.mpv.command(if back { "frame-back-step" } else { "frame-step" }, &[]);
+        let _ = self.mpv().command(if back { "frame-back-step" } else { "frame-step" }, &[]);
     }
 
     pub fn muted(&self) -> bool {
-        self.mpv.get_property::<bool>("mute").unwrap_or(false)
+        self.mpv().get_property::<bool>("mute").unwrap_or(false)
     }
 
     pub fn set_muted(&self, muted: bool) {
-        let _ = self.mpv.set_property("mute", muted);
+        let _ = self.mpv().set_property("mute", muted);
     }
 
     pub fn toggle_mute(&self) {
@@ -261,13 +312,13 @@ impl Player {
 
     /// mpv's `volume` is a double property.
     pub fn volume(&self) -> i64 {
-        self.mpv.get_property::<f64>("volume").map_or(100, |v| v.round() as i64)
+        self.mpv().get_property::<f64>("volume").map_or(100, |v| v.round() as i64)
     }
 
     /// Sets volume (clamped to `0..=100`); unmutes when raised above 0.
     pub fn set_volume(&self, volume: i64) -> i64 {
         let volume = volume.clamp(0, 100);
-        let _ = self.mpv.set_property("volume", volume as f64);
+        let _ = self.mpv().set_property("volume", volume as f64);
         if volume > 0 && self.muted() {
             self.set_muted(false);
         }
@@ -277,16 +328,16 @@ impl Player {
     /// `volumeUp` / `volumeDown`: steps of 5, clamped to 0..=100.
     pub fn change_volume(&self, delta: i64) -> i64 {
         let volume = (self.volume() + delta).clamp(0, 100);
-        let _ = self.mpv.set_property("volume", volume as f64);
+        let _ = self.mpv().set_property("volume", volume as f64);
         volume
     }
 
     /// Returns the track's artist metadata tag if mpv read one.
     pub fn artist(&self) -> Option<String> {
-        self.mpv
+        self.mpv()
             .get_property::<String>("metadata/by-key/artist")
             .ok()
-            .or_else(|| self.mpv.get_property::<String>("metadata/by-key/ARTIST").ok())
+            .or_else(|| self.mpv().get_property::<String>("metadata/by-key/ARTIST").ok())
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
     }
@@ -294,7 +345,7 @@ impl Player {
     /// Drains mpv's event queue without blocking (`on_mpv_events`).
     pub fn poll_events(&self) -> Vec<PlayerEvent> {
         let mut out = Vec::new();
-        while let Some(event) = self.mpv.wait_event(0.0) {
+        while let Some(event) = self.mpv().wait_event(0.0) {
             let Ok(Event::PropertyChange { name, change, .. }) = event else {
                 continue;
             };
@@ -310,6 +361,18 @@ impl Player {
             }
         }
         out
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.free_gl();
+        if !self.mpv.is_null() {
+            unsafe {
+                drop(Box::from_raw(self.mpv));
+            }
+            self.mpv = std::ptr::null_mut();
+        }
     }
 }
 
@@ -357,5 +420,11 @@ mod tests {
         let player = Player::new(true, 80, &dir).unwrap();
         assert_eq!(player.volume(), 33);
         assert!(player.muted());
+        assert_eq!(player.mpv().get_property::<String>("hwdec").unwrap(), "no");
+        assert_eq!(player.mpv().get_property::<String>("fbo-format").unwrap(), "rgba8");
+        drop(player);
+        // Verify repeated create + drop succeeds without leaking or crashing.
+        let player2 = Player::new(false, 50, &dir).unwrap();
+        assert_eq!(player2.volume(), 33);
     }
 }

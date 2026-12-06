@@ -4,7 +4,7 @@
 //! the GTK thread through a channel polled while work is outstanding.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -18,6 +18,9 @@ use gtk::prelude::*;
 use qimgv_decode::thumbnail::{Thumbnail, ThumbnailCache, thumbnail};
 
 const POLL: Duration = Duration::from_millis(16);
+/// Maximum thumbnail textures kept resident in memory per directory; evicted entries
+/// reload cheaply from the on-disk thumbnail cache if scrolled back into view.
+const MAX_CACHED_TEXTURES: usize = 512;
 
 type Key = (PathBuf, u32, bool);
 
@@ -31,6 +34,7 @@ pub struct Thumbnails {
     results: mpsc::Receiver<(Key, Result<Thumbnail, String>)>,
     requested: RefCell<HashSet<Key>>,
     done: RefCell<HashMap<Key, (gdk::Texture, String)>>,
+    order: RefCell<VecDeque<Key>>,
     /// Pictures currently showing a key; updated when the thumbnail arrives.
     bound: RefCell<HashMap<Key, Vec<glib::WeakRef<gtk::Picture>>>>,
     labels: RefCell<HashMap<Key, Vec<glib::WeakRef<gtk::Label>>>>,
@@ -68,6 +72,7 @@ impl Thumbnails {
             results: rx,
             requested: RefCell::default(),
             done: RefCell::default(),
+            order: RefCell::default(),
             bound: RefCell::default(),
             labels: RefCell::default(),
             polling: RefCell::default(),
@@ -155,7 +160,19 @@ impl Thumbnails {
                     }
                 }
             }
-            self.done.borrow_mut().insert(key, (texture, text));
+            let mut done = self.done.borrow_mut();
+            let mut order = self.order.borrow_mut();
+            if done.insert(key.clone(), (texture, text)).is_none() {
+                order.push_back(key);
+                while done.len() > MAX_CACHED_TEXTURES {
+                    if let Some(evicted) = order.pop_front() {
+                        done.remove(&evicted);
+                        self.requested.borrow_mut().remove(&evicted);
+                    } else {
+                        break;
+                    }
+                }
+            }
         }
     }
 
@@ -165,6 +182,7 @@ impl Thumbnails {
         lock.lock().expect("queue lock").pending.clear();
         self.requested.borrow_mut().clear();
         self.done.borrow_mut().clear();
+        self.order.borrow_mut().clear();
         self.bound.borrow_mut().clear();
         self.labels.borrow_mut().clear();
     }

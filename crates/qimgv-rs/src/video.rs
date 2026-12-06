@@ -6,8 +6,10 @@
 //!   mute toggle and volume slider (matching the user's patched C++ qimgv).
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use gtk4 as gtk;
@@ -27,6 +29,41 @@ const SEEK_SECONDS: i64 = 10;
 /// `volumeUp` / `volumeDown`.
 const VOLUME_STEP: i64 = 5;
 
+static NEXT_GL_AREA_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    /// Main-thread registry of live `GLArea` weak refs keyed by `u64` ID.
+    /// Passing only the `u64` into mpv's background update callback guarantees no
+    /// GTK object or `ThreadGuard` is ever dropped on mpv's thread.
+    static GL_AREAS: RefCell<HashMap<u64, glib::WeakRef<gtk::GLArea>>> = RefCell::default();
+}
+
+fn register_gl_area(area: &gtk::GLArea) -> u64 {
+    let id = NEXT_GL_AREA_ID.fetch_add(1, Ordering::Relaxed);
+    GL_AREAS.with(|map| {
+        map.borrow_mut().insert(id, area.downgrade());
+    });
+    id
+}
+
+fn unregister_gl_area(id: u64) {
+    if id != 0 {
+        GL_AREAS.with(|map| {
+            map.borrow_mut().remove(&id);
+        });
+    }
+}
+
+fn queue_gl_area(id: u64) {
+    GL_AREAS.with(|map| {
+        if let Some(area) = map.borrow().get(&id).and_then(glib::WeakRef::upgrade) {
+            if area.is_visible() {
+                area.queue_render();
+            }
+        }
+    });
+}
+
 pub struct VideoWidgets {
     pub area: gtk::GLArea,
     pub controls: gtk::Box,
@@ -43,6 +80,7 @@ pub struct VideoWidgets {
     audio_subtitle: gtk::Label,
     audio_ext: RefCell<String>,
     audio_generation: Cell<u64>,
+    gl_area_id: Cell<u64>,
     player: RefCell<Option<Player>>,
     /// File to load once the render context exists: mpv opens its video output at load
     /// time and does not retry, so loading earlier would play audio only.
@@ -54,6 +92,8 @@ pub struct VideoWidgets {
     hide_timer: RefCell<Option<glib::SourceId>>,
     position: Cell<f64>,
     duration: Cell<f64>,
+    last_pos_sec: Cell<u64>,
+    last_dur_sec: Cell<u64>,
     paused: Cell<bool>,
     muted: Cell<bool>,
     volume: Cell<i64>,
@@ -192,6 +232,7 @@ impl VideoWidgets {
             audio_subtitle,
             audio_ext: RefCell::new(String::new()),
             audio_generation: Cell::new(0),
+            gl_area_id: Cell::new(0),
             player: RefCell::new(None),
             pending: RefCell::new(None),
             renderer: RefCell::new(None),
@@ -201,6 +242,8 @@ impl VideoWidgets {
             hide_timer: RefCell::new(None),
             position: Cell::new(0.0),
             duration: Cell::new(0.0),
+            last_pos_sec: Cell::new(u64::MAX),
+            last_dur_sec: Cell::new(u64::MAX),
             paused: Cell::new(false),
             muted: Cell::new(muted),
             volume: Cell::new(volume),
@@ -270,16 +313,12 @@ pub fn connect(ui: &Rc<Ui>) {
         }
         if let Some(player) = video.player.borrow_mut().as_mut() {
             if !player.has_gl() {
-                let target = glib::thread_guard::ThreadGuard::new(area.downgrade());
-                let target = std::sync::Arc::new(std::sync::Mutex::new(target));
+                if video.gl_area_id.get() == 0 {
+                    video.gl_area_id.set(register_gl_area(area));
+                }
+                let id = video.gl_area_id.get();
                 let result = player.init_gl(crate::gl::proc_address, move || {
-                    let target = target.clone();
-                    glib::MainContext::default().invoke(move || {
-                        let guard = target.lock().expect("render target");
-                        if let Some(area) = guard.get_ref().upgrade() {
-                            area.queue_render();
-                        }
-                    });
+                    glib::MainContext::default().invoke(move || queue_gl_area(id));
                 });
                 if let Err(error) = result {
                     eprintln!("{error}");
@@ -301,6 +340,15 @@ pub fn connect(ui: &Rc<Ui>) {
         let fbo = renderer.bound_framebuffer();
         video.with_player(|p| p.render(fbo, w, h));
         glib::Propagation::Stop
+    });
+
+    // Release mpv's GL render context while the GLArea context is still valid.
+    let unrealize_ui = Rc::downgrade(ui);
+    ui.video.area.connect_unrealize(move |_| {
+        if let Some(ui) = unrealize_ui.upgrade() {
+            destroy_player(&ui.video);
+            unregister_gl_area(ui.video.gl_area_id.replace(0));
+        }
     });
 
     // Play / pause button
@@ -425,6 +473,8 @@ pub fn play(ui: &Rc<Ui>, path: &Path) {
     video.audio_mode.set(is_audio);
     video.position.set(0.0);
     video.duration.set(0.0);
+    video.last_pos_sec.set(0);
+    video.last_dur_sec.set(0);
     video.paused.set(false);
     video.pos_label.set_text("0:00");
     video.dur_label.set_text("0:00");
@@ -435,6 +485,9 @@ pub fn play(ui: &Rc<Ui>, path: &Path) {
 
     if is_audio {
         video.pending.take();
+        // If we were just playing a video, release mpv's GL render context so audio mode
+        // does not keep video FBOs/shaders pinned in VRAM.
+        free_gl_resources(video);
         video.area.set_visible(false);
         video.audio_view.set_visible(true);
         setup_audio_view(ui, path);
@@ -508,18 +561,44 @@ fn setup_audio_view(ui: &Rc<Ui>, path: &Path) {
     });
 }
 
-/// Leaves video/audio mode (an image became current or window closed).
+/// Frees mpv's OpenGL render context while the GLArea context is current.
+fn free_gl_resources(video: &VideoWidgets) {
+    let has_gl = video.player.borrow().as_ref().is_some_and(Player::has_gl);
+    if has_gl {
+        if video.area.is_realized() {
+            video.area.make_current();
+        }
+        if let Some(player) = video.player.borrow_mut().as_mut() {
+            player.free_gl();
+        }
+    }
+    video.renderer.borrow_mut().take();
+}
+
+/// Tears down mpv's GL render context and destroys the `Mpv` handle completely so leaving
+/// video/audio mode returns VRAM to the image-viewer baseline.
+fn destroy_player(video: &VideoWidgets) {
+    video.with_player(Player::stop);
+    free_gl_resources(video);
+    video.player.borrow_mut().take();
+}
+
+/// Leaves video/audio mode (an image became current or window closed) and releases mpv VRAM.
 pub fn stop(ui: &Ui) {
     let video = &ui.video;
     video.cancel_hide_timer();
     video.audio_generation.set(video.audio_generation.get() + 1);
     video.audio_mode.set(false);
     video.pending.take();
+    video.last_pos_sec.set(u64::MAX);
+    video.last_dur_sec.set(u64::MAX);
     if video.active.replace(false) {
-        video.with_player(Player::stop);
         video.area.set_visible(false);
         video.audio_view.set_visible(false);
         video.controls.set_visible(false);
+    }
+    if video.player.borrow().is_some() {
+        destroy_player(video);
     }
 }
 
@@ -636,10 +715,19 @@ fn clock(seconds: f64) -> String {
 fn update_time_widgets(video: &VideoWidgets) {
     let pos = video.position.get();
     let dur = video.duration.get();
-    video.pos_label.set_text(&clock(pos));
-    video.dur_label.set_text(&clock(dur));
+    let pos_sec = pos.max(0.0) as u64;
+    let dur_sec = dur.max(0.0) as u64;
+    if video.last_pos_sec.replace(pos_sec) != pos_sec {
+        video.pos_label.set_text(&clock(pos));
+    }
+    if video.last_dur_sec.replace(dur_sec) != dur_sec {
+        video.dur_label.set_text(&clock(dur));
+    }
     if dur > 0.0 && !video.seek_scale.state_flags().contains(gtk::StateFlags::ACTIVE) {
-        video.seek_scale.set_value(pos.clamp(0.0, dur));
+        let target = pos.clamp(0.0, dur);
+        if (video.seek_scale.value() - target).abs() >= 0.25 {
+            video.seek_scale.set_value(target);
+        }
     }
 }
 
