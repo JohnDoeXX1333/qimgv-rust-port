@@ -221,11 +221,15 @@ label.infobar {{
 }}
 box.qimgv-menu button {{ color: {overlay_text}; }}
 box.qimgv-menu button:hover {{ background-color: alpha({accent}, 0.35); }}
-scrolledwindow.thumb-panel {{ background-color: {topbar_bg}; }}
+scrolledwindow.thumb-panel, scrolledwindow.thumb-panel listview {{
+    background-color: {topbar_bg};
+    color: {text};
+}}
 scrolledwindow.folder-view, scrolledwindow.folder-view gridview {{
     background-color: {folder_bg};
     color: {text};
 }}
+gridview > child, listview > row {{ border-radius: 8px; }}
 gridview > child:selected, listview > row:selected {{ background-color: alpha({accent}, 0.55); }}
 
 box.video-controls {{
