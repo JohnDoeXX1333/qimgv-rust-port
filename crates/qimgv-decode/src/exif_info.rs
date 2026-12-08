@@ -27,7 +27,10 @@ pub fn exif_tags(path: &Path) -> BTreeMap<String, String> {
         other => other.display_as(Tag::Make).to_string(),
     };
     let rational = |value: &Value| match value {
-        Value::Rational(r) => r.first().map(|r| (f64::from(r.num), f64::from(r.denom))),
+        Value::Rational(r) => r
+            .first()
+            .filter(|r| r.denom > 0)
+            .map(|r| (f64::from(r.num), f64::from(r.denom))),
         _ => None,
     };
 
@@ -41,15 +44,19 @@ pub fn exif_tags(path: &Path) -> BTreeMap<String, String> {
         tags.insert("Date/Time".into(), text(v));
     }
     if let Some((num, den)) = field(Tag::ExposureTime).and_then(rational) {
-        let value = if num < den {
-            format!("1/{} sec", (den / num).round())
-        } else {
-            format!("{} sec", (num / den).round())
-        };
-        tags.insert("ExposureTime".into(), value);
+        if num > 0.0 {
+            let value = if num < den {
+                format!("1/{} sec", (den / num).round())
+            } else {
+                format!("{} sec", (num / den).round())
+            };
+            tags.insert("ExposureTime".into(), value);
+        }
     }
     if let Some((num, den)) = field(Tag::FNumber).and_then(rational) {
-        tags.insert("F Number".into(), format!("f/{}", format_g3(num / den)));
+        if num > 0.0 {
+            tags.insert("F Number".into(), format!("f/{}", format_g3(num / den)));
+        }
     }
     if let Some(v) = field(Tag::PhotographicSensitivity) {
         tags.insert("ISO Speed ratings".into(), number_list(v));
@@ -58,7 +65,9 @@ pub fn exif_tags(path: &Path) -> BTreeMap<String, String> {
         tags.insert("Flash".into(), number_list(v));
     }
     if let Some((num, den)) = field(Tag::FocalLength).and_then(rational) {
-        tags.insert("Focal Length".into(), format!("{} mm", format_g3(num / den)));
+        if num > 0.0 {
+            tags.insert("Focal Length".into(), format!("{} mm", format_g3(num / den)));
+        }
     }
     // Cameras store UserComment as Undefined; some writers (Pillow) use Byte.
     let comment_bytes = match field(Tag::UserComment) {

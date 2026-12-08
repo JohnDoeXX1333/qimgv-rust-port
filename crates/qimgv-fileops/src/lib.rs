@@ -232,7 +232,12 @@ pub fn show_in_directory(path: &Path) -> Result<String, String> {
     Command::new(program)
         .args(&args)
         .spawn()
-        .map(|_| format!("{program} {}", args.join(" ")))
+        .map(|mut child| {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            format!("{program} {}", args.join(" "))
+        })
         .map_err(|e| format!("{program}: {e}"))
 }
 

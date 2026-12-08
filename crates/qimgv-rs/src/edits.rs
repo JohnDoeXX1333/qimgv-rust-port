@@ -1,6 +1,10 @@
 //! Image edits and saving: `Core::edit_template`, `rotateByDegrees`, `flipH/V`, `resize`,
 //! `discardEdits`, `saveCurrentFile(As)` (`upstream/qimgv/core.cpp:982-1075`) and the save
 //! overlay that `showSaveOverlay` enables.
+//!
+//! Disk encoding (`save::save`) and large resizes run off the GTK main thread via
+//! `gio::spawn_blocking`, validating that the current path has not changed before mutating
+//! viewer state.
 
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -53,7 +57,6 @@ pub fn connect_save_overlay(ui: &Rc<Ui>) {
 
 /// `edit_template` in document view: replace the edited image and show it.
 pub fn apply(ui: &Ui, operation: impl FnOnce(&DecodedImage) -> Option<DecodedImage>) {
-    // edit_template works on static images only.
     if ui.movie.is_active() {
         show_message(ui, "Editing animated images is not supported");
         return;
@@ -64,7 +67,10 @@ pub fn apply(ui: &Ui, operation: impl FnOnce(&DecodedImage) -> Option<DecodedIma
     let Some(result) = operation(&current) else {
         return;
     };
-    let result = Arc::new(result);
+    apply_result(ui, Arc::new(result));
+}
+
+fn apply_result(ui: &Ui, result: Arc<DecodedImage>) {
     ui.state.borrow_mut().edited = Some(result.clone());
     ui.canvas.show_image(result);
     ui.save_overlay.set_visible(ui.show_save_overlay);
@@ -97,9 +103,9 @@ pub fn discard(ui: &Ui) {
     crate::info::update(ui);
 }
 
-/// `saveCurrentFileAs`: writes the current (edited or original) image to `dest`, or over
-/// the open file when `dest` is `None`.
-pub fn save_current(ui: &Ui, dest: Option<PathBuf>) {
+/// `saveCurrentFileAs`: encodes and writes the current (edited or original) image off the
+/// GTK main thread so large PNG/JPEG saves never freeze the UI.
+pub fn save_current(ui: &Rc<Ui>, dest: Option<PathBuf>) {
     let (image, path) = {
         let state = ui.state.borrow();
         (state.current_image(), dest.or_else(|| state.current_path()))
@@ -107,22 +113,47 @@ pub fn save_current(ui: &Ui, dest: Option<PathBuf>) {
     let (Some(image), Some(path)) = (image, path) else {
         return;
     };
-    match save::save(&image, &path, ui.jpeg_quality) {
-        Ok(()) => {
-            {
-                let mut state = ui.state.borrow_mut();
-                if state.current_path().as_deref() == Some(path.as_path()) {
-                    // ImageStatic::save swaps the edited image in as the new original.
-                    state.original = Some(image);
-                    state.edited = None;
+    let quality = ui.jpeg_quality;
+    let weak = Rc::downgrade(ui);
+    let save_image = Arc::clone(&image);
+    let save_path = path.clone();
+    glib::spawn_future_local(async move {
+        let result = gio::spawn_blocking(move || save::save(&save_image, &save_path, quality)).await;
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        match result {
+            Ok(Ok(())) => {
+                let mut hide_overlay = false;
+                {
+                    let mut state = ui.state.borrow_mut();
+                    state.frames.remove(&path);
+                    if state.cache.contains_key(&path) || state.current_path().as_deref() == Some(path.as_path()) {
+                        state.cache.insert(path.clone(), Arc::clone(&image));
+                    }
+                    if state.current_path().as_deref() == Some(path.as_path()) {
+                        // Only clear `edited` if the user hasn't made another edit while saving.
+                        let still_same = state
+                            .current_image()
+                            .is_some_and(|cur| Arc::ptr_eq(&cur, &image));
+                        if still_same {
+                            state.set_current_image(path.clone(), Arc::clone(&image));
+                            hide_overlay = true;
+                        }
+                    }
                 }
+                ui.thumbs.invalidate(&path);
+                crate::info::invalidate_cache(&ui);
+                if hide_overlay {
+                    ui.save_overlay.set_visible(false);
+                }
+                crate::info::update(&ui);
+                show_message(&ui, &format!("File saved: {}", path.display()));
             }
-            ui.save_overlay.set_visible(false);
-            crate::info::update(ui);
-            show_message(ui, &format!("File saved: {}", path.display()));
+            Ok(Err(error)) => crate::show_status(&ui.status, &format!("Could not save file: {error}")),
+            Err(_) => crate::show_status(&ui.status, "Could not save file: worker cancelled"),
         }
-        Err(error) => crate::show_status(&ui.status, &format!("Could not save file: {error}")),
-    }
+    });
 }
 
 pub fn save_as(ui: &Rc<Ui>) {
@@ -138,10 +169,17 @@ pub fn save_as(ui: &Rc<Ui>) {
     });
 }
 
-/// Resize dialog: width and height with an optional fixed aspect ratio (a subset of
-/// upstream's ResizeDialog), scaled with level 1 as `Core::resize` does.
+/// Resize dialog: width and height with an optional fixed aspect ratio, scaled with level 1
+/// off the GTK main thread.
 pub fn resize_dialog(ui: &Rc<Ui>) {
-    let Some(current) = ui.state.borrow().current_image() else {
+    if ui.movie.is_active() {
+        show_message(ui, "Editing animated images is not supported");
+        return;
+    }
+    let (Some(current), Some(target_path)) = (
+        ui.state.borrow().current_image(),
+        ui.state.borrow().current_path(),
+    ) else {
         return;
     };
     let (w0, h0) = (current.width(), current.height());
@@ -200,21 +238,52 @@ pub fn resize_dialog(ui: &Rc<Ui>) {
     }
     let close = dialog.clone();
     cancel.connect_clicked(move |_| close.close());
+    let esc = gtk::EventControllerKey::new();
+    let esc_close = dialog.clone();
+    esc.connect_key_pressed(move |_, key, _, _| {
+        if key == gtk::gdk::Key::Escape {
+            esc_close.close();
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
+    dialog.add_controller(esc);
+
     let (ui, close) = (ui.clone(), dialog.clone());
     ok.connect_clicked(move |_| {
         let (w, h) = (width.value() as u32, height.value() as u32);
         close.close();
-        if (w, h) != (w0, h0) {
-            apply(&ui, |image| Some(scale::scale_level(image, w, h, 1)));
-            eprintln!("resized to {w}x{h}");
+        if (w, h) == (w0, h0) {
+            return;
         }
+        let img = Arc::clone(&current);
+        let orig = Arc::clone(&current);
+        let expected_path = target_path.clone();
+        let weak = Rc::downgrade(&ui);
+        glib::spawn_future_local(async move {
+            let job = gio::spawn_blocking(move || scale::scale_level(&img, w, h, 1)).await;
+            let (Some(ui), Ok(resized)) = (weak.upgrade(), job) else {
+                return;
+            };
+            let still_same = {
+                let state = ui.state.borrow();
+                state.current_path().as_deref() == Some(expected_path.as_path())
+                    && state.current_image().is_some_and(|cur| Arc::ptr_eq(&cur, &orig))
+            };
+            if still_same {
+                apply_result(&ui, Arc::new(resized));
+            }
+        });
     });
     dialog.present();
 }
 
 /// `showMessageSuccess`: the status label for 1.5 s.
 pub fn show_message(ui: &Ui, message: &str) {
-    eprintln!("{message}");
+    if crate::debug_enabled() {
+        eprintln!("{message}");
+    }
     ui.status.set_text(message);
     ui.status.set_visible(true);
     let status = ui.status.clone();

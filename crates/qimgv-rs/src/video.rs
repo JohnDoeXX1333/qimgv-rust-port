@@ -9,7 +9,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use gtk4 as gtk;
@@ -22,7 +23,8 @@ use qimgv_video::{Player, PlayerEvent};
 
 use crate::controls::Ui;
 
-const POLL: Duration = Duration::from_millis(100);
+const POLL_PLAYING: Duration = Duration::from_millis(100);
+const POLL_PAUSED: Duration = Duration::from_millis(350);
 const CONTROLS_HIDE_DELAY: Duration = Duration::from_millis(2500);
 /// `seekForward` / `seekBackward`.
 const SEEK_SECONDS: i64 = 10;
@@ -33,8 +35,9 @@ static NEXT_GL_AREA_ID: AtomicU64 = AtomicU64::new(1);
 
 thread_local! {
     /// Main-thread registry of live `GLArea` weak refs keyed by `u64` ID.
-    /// Passing only the `u64` into mpv's background update callback guarantees no
-    /// GTK object or `ThreadGuard` is ever dropped on mpv's thread.
+    /// Passing only the `u64` + `Arc<AtomicBool>` into mpv's background update callback
+    /// guarantees no GTK object is ever dropped on mpv's thread and coalesces redundant
+    /// frame notifications.
     static GL_AREAS: RefCell<HashMap<u64, glib::WeakRef<gtk::GLArea>>> = RefCell::default();
 }
 
@@ -54,7 +57,8 @@ fn unregister_gl_area(id: u64) {
     }
 }
 
-fn queue_gl_area(id: u64) {
+fn queue_gl_area(id: u64, queued_flag: &AtomicBool) {
+    queued_flag.store(false, Ordering::Release);
     GL_AREAS.with(|map| {
         if let Some(area) = map.borrow().get(&id).and_then(glib::WeakRef::upgrade) {
             if area.is_visible() {
@@ -81,6 +85,7 @@ pub struct VideoWidgets {
     audio_ext: RefCell<String>,
     audio_generation: Cell<u64>,
     gl_area_id: Cell<u64>,
+    render_queued: Arc<AtomicBool>,
     player: RefCell<Option<Player>>,
     /// File to load once the render context exists: mpv opens its video output at load
     /// time and does not retry, so loading earlier would play audio only.
@@ -90,6 +95,8 @@ pub struct VideoWidgets {
     audio_mode: Cell<bool>,
     controls_hovered: Cell<bool>,
     hide_timer: RefCell<Option<glib::SourceId>>,
+    poll_timer: RefCell<Option<glib::SourceId>>,
+    poll_paused_rate: Cell<bool>,
     position: Cell<f64>,
     duration: Cell<f64>,
     last_pos_sec: Cell<u64>,
@@ -97,6 +104,11 @@ pub struct VideoWidgets {
     paused: Cell<bool>,
     muted: Cell<bool>,
     volume: Cell<i64>,
+    /// True once the user adjusts volume/mute in-session so VRAM teardown preserves it
+    /// even if `mpv.conf` sets `volume` or `mute`.
+    user_changed_audio: Cell<bool>,
+    /// Live-reloaded letterbox background color, re-applied when recreating `Player`.
+    theme_bg: RefCell<Option<String>>,
 }
 
 impl VideoWidgets {
@@ -233,6 +245,7 @@ impl VideoWidgets {
             audio_ext: RefCell::new(String::new()),
             audio_generation: Cell::new(0),
             gl_area_id: Cell::new(0),
+            render_queued: Arc::new(AtomicBool::new(false)),
             player: RefCell::new(None),
             pending: RefCell::new(None),
             renderer: RefCell::new(None),
@@ -240,6 +253,8 @@ impl VideoWidgets {
             audio_mode: Cell::new(false),
             controls_hovered: Cell::new(false),
             hide_timer: RefCell::new(None),
+            poll_timer: RefCell::new(None),
+            poll_paused_rate: Cell::new(false),
             position: Cell::new(0.0),
             duration: Cell::new(0.0),
             last_pos_sec: Cell::new(u64::MAX),
@@ -247,6 +262,8 @@ impl VideoWidgets {
             paused: Cell::new(false),
             muted: Cell::new(muted),
             volume: Cell::new(volume),
+            user_changed_audio: Cell::new(false),
+            theme_bg: RefCell::new(None),
         }
     }
 
@@ -270,6 +287,12 @@ impl VideoWidgets {
 
     fn cancel_hide_timer(&self) {
         if let Some(id) = self.hide_timer.take() {
+            id.remove();
+        }
+    }
+
+    fn cancel_poll_timer(&self) {
+        if let Some(id) = self.poll_timer.take() {
             id.remove();
         }
     }
@@ -302,7 +325,9 @@ pub fn connect(ui: &Rc<Ui>) {
         if video.renderer.borrow().is_none() {
             match crate::gl::Renderer::new() {
                 Ok(renderer) => {
-                    eprintln!("video GL: {}", renderer.diagnostics());
+                    if crate::debug_enabled() {
+                        eprintln!("video GL: {}", renderer.diagnostics());
+                    }
                     *video.renderer.borrow_mut() = Some(renderer);
                 }
                 Err(error) => {
@@ -317,8 +342,12 @@ pub fn connect(ui: &Rc<Ui>) {
                     video.gl_area_id.set(register_gl_area(area));
                 }
                 let id = video.gl_area_id.get();
+                let queued = Arc::clone(&video.render_queued);
                 let result = player.init_gl(crate::gl::proc_address, move || {
-                    glib::MainContext::default().invoke(move || queue_gl_area(id));
+                    if !queued.swap(true, Ordering::AcqRel) {
+                        let flag = Arc::clone(&queued);
+                        glib::MainContext::default().invoke(move || queue_gl_area(id, &flag));
+                    }
                 });
                 if let Err(error) = result {
                     eprintln!("{error}");
@@ -368,6 +397,7 @@ pub fn connect(ui: &Rc<Ui>) {
             if dur > 0.0 {
                 let target = value.clamp(0.0, dur);
                 ui.video.position.set(target);
+                ui.video.last_pos_sec.set(target.max(0.0) as u64);
                 ui.video.pos_label.set_text(&clock(target));
                 ui.video.with_player(|p| p.seek_absolute(target));
             }
@@ -384,6 +414,7 @@ pub fn connect(ui: &Rc<Ui>) {
                 p.toggle_mute();
                 p.muted()
             }) {
+                ui.video.user_changed_audio.set(true);
                 ui.video.muted.set(muted);
                 sync_volume_widgets(&ui.video);
             }
@@ -400,6 +431,7 @@ pub fn connect(ui: &Rc<Ui>) {
                 let v = p.set_volume(vol);
                 (v, p.muted())
             }) {
+                ui.video.user_changed_audio.set(true);
                 ui.video.volume.set(actual);
                 ui.video.muted.set(muted);
                 sync_volume_widgets(&ui.video);
@@ -446,12 +478,20 @@ pub fn connect(ui: &Rc<Ui>) {
 fn ensure_player(ui: &Ui) -> bool {
     let video = &ui.video;
     if video.player.borrow().is_none() {
-        match Player::new(video.muted.get(), video.volume.get(), &ui.config_dir.join("mpv")) {
+        let mpv_dir = ui.config_dir.join("mpv");
+        let respect_conf_audio = !video.user_changed_audio.get();
+        match Player::new_with_options(video.muted.get(), video.volume.get(), &mpv_dir, respect_conf_audio) {
             Ok(player) => {
-                // Sync actual initial mute/volume (in case mpv.conf overrode defaults).
+                // Sync actual initial mute/volume (in case mpv.conf overrode defaults on first init).
                 video.muted.set(player.muted());
                 video.volume.set(player.volume());
                 sync_volume_widgets(video);
+                // Re-apply live-reloaded theme background color if mpv.conf does not specify one.
+                if qimgv_video::background_color_from_conf(&mpv_dir).is_none() {
+                    if let Some(bg) = video.theme_bg.borrow().as_deref() {
+                        player.set_background_color(bg);
+                    }
+                }
                 *video.player.borrow_mut() = Some(player);
             }
             Err(error) => {
@@ -493,10 +533,10 @@ pub fn play(ui: &Rc<Ui>, path: &Path) {
         setup_audio_view(ui, path);
         let loaded = video.with_player(|p| p.load_audio(path)).unwrap_or(Ok(()));
         if let Err(error) = loaded {
+            stop(ui);
             crate::show_status(&ui.status, &error);
             return;
         }
-        eprintln!("audio {}", path.display());
     } else {
         video.audio_generation.set(video.audio_generation.get() + 1);
         video.audio_view.set_visible(false);
@@ -504,6 +544,7 @@ pub fn play(ui: &Rc<Ui>, path: &Path) {
         if ready {
             let loaded = video.with_player(|p| p.load(path)).unwrap_or(Ok(()));
             if let Err(error) = loaded {
+                stop(ui);
                 crate::show_status(&ui.status, &error);
                 return;
             }
@@ -512,13 +553,11 @@ pub fn play(ui: &Rc<Ui>, path: &Path) {
         }
         video.area.set_visible(true);
         video.area.queue_render();
-        eprintln!("video {}", path.display());
     }
 
     reveal_controls(ui);
-    if !video.active.replace(true) {
-        poll(ui);
-    }
+    video.active.set(true);
+    ensure_poll(ui, false);
 }
 
 fn setup_audio_view(ui: &Rc<Ui>, path: &Path) {
@@ -572,6 +611,7 @@ fn free_gl_resources(video: &VideoWidgets) {
             player.free_gl();
         }
     }
+    video.render_queued.store(false, Ordering::Release);
     video.renderer.borrow_mut().take();
 }
 
@@ -587,23 +627,26 @@ fn destroy_player(video: &VideoWidgets) {
 pub fn stop(ui: &Ui) {
     let video = &ui.video;
     video.cancel_hide_timer();
+    video.cancel_poll_timer();
     video.audio_generation.set(video.audio_generation.get() + 1);
     video.audio_mode.set(false);
     video.pending.take();
     video.last_pos_sec.set(u64::MAX);
     video.last_dur_sec.set(u64::MAX);
-    if video.active.replace(false) {
-        video.area.set_visible(false);
-        video.audio_view.set_visible(false);
-        video.controls.set_visible(false);
-    }
+    video.active.set(false);
+    // Always hide media widgets even if `play()` failed before setting `active = true`.
+    video.area.set_visible(false);
+    video.audio_view.set_visible(false);
+    video.controls.set_visible(false);
     if video.player.borrow().is_some() {
         destroy_player(video);
     }
 }
 
-/// Updates mpv's letterbox background color live when the theme reloads.
+/// Updates mpv's letterbox background color live when the theme reloads, and remembers it
+/// for any freshly recreated `Player` after VRAM teardown.
 pub fn set_background_color(ui: &Ui, color: &str) {
+    *ui.video.theme_bg.borrow_mut() = Some(color.to_owned());
     ui.video.with_player(|p| p.set_background_color(color));
     if ui.video.active.get() && !ui.video.audio_mode.get() {
         ui.video.area.queue_render();
@@ -635,16 +678,26 @@ fn schedule_controls_hide(ui: &Rc<Ui>) {
     *video.hide_timer.borrow_mut() = Some(id);
 }
 
-fn poll(ui: &Rc<Ui>) {
+/// Ensures at most one poll timer runs while media is active, slowing down when paused.
+fn ensure_poll(ui: &Rc<Ui>, paused_rate: bool) {
+    let video = &ui.video;
+    if video.poll_timer.borrow().is_some() && video.poll_paused_rate.get() == paused_rate {
+        return;
+    }
+    video.cancel_poll_timer();
+    video.poll_paused_rate.set(paused_rate);
+    let interval = if paused_rate { POLL_PAUSED } else { POLL_PLAYING };
     let weak = Rc::downgrade(ui);
-    glib::timeout_add_local(POLL, move || {
+    let id = glib::timeout_add_local(interval, move || {
         let Some(ui) = weak.upgrade() else {
             return glib::ControlFlow::Break;
         };
         let video = &ui.video;
         if !video.active.get() {
+            video.poll_timer.take();
             return glib::ControlFlow::Break;
         }
+        let mut pause_changed = None;
         for event in video.with_player(Player::poll_events).unwrap_or_default() {
             match event {
                 PlayerEvent::Position(t) => video.position.set(t),
@@ -657,6 +710,7 @@ fn poll(ui: &Rc<Ui>) {
                 }
                 PlayerEvent::Paused(p) => {
                     video.paused.set(p);
+                    pause_changed = Some(p);
                     video.play_button.set_icon_name(if p {
                         "media-playback-start-symbolic"
                     } else {
@@ -668,7 +722,6 @@ fn poll(ui: &Rc<Ui>) {
                     } else {
                         schedule_controls_hide(&ui);
                     }
-                    eprintln!("video paused {p}");
                 }
                 PlayerEvent::Muted(m) => {
                     video.muted.set(m);
@@ -678,14 +731,13 @@ fn poll(ui: &Rc<Ui>) {
                     video.volume.set(v.clamp(0, 100));
                     sync_volume_widgets(video);
                 }
-                PlayerEvent::Title(title) => {
-                    if video.audio_mode.get() && !title.trim().is_empty() {
-                        let clean = Path::new(&title)
-                            .file_stem()
-                            .filter(|_| title.contains('/'))
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .unwrap_or(title);
-                        video.audio_title.set_text(&clean);
+                PlayerEvent::Title(_) => {
+                    if video.audio_mode.get() {
+                        // Use real ID3/Vorbis title tag (never mangle titles containing `/`
+                        // or overwrite clean file stems with raw filenames).
+                        if let Some(tag_title) = video.with_player(Player::title).flatten() {
+                            video.audio_title.set_text(&tag_title);
+                        }
                         let ext = video.audio_ext.borrow().clone();
                         let artist = video.with_player(Player::artist).flatten();
                         let sub = match artist {
@@ -699,8 +751,16 @@ fn poll(ui: &Rc<Ui>) {
             }
         }
         update_time_widgets(video);
+        if let Some(p) = pause_changed {
+            if p != video.poll_paused_rate.get() {
+                video.poll_timer.take();
+                ensure_poll(&ui, p);
+                return glib::ControlFlow::Break;
+            }
+        }
         glib::ControlFlow::Continue
     });
+    *video.poll_timer.borrow_mut() = Some(id);
 }
 
 fn clock(seconds: f64) -> String {
@@ -761,21 +821,21 @@ pub fn action(ui: &Rc<Ui>, action: qimgv_core::Action) -> bool {
         Action::FrameStepBack if !video.audio_mode.get() => p.frame_step(true),
         Action::VolumeUp => {
             let v = p.change_volume(VOLUME_STEP);
+            video.user_changed_audio.set(true);
             video.volume.set(v);
             sync_volume_widgets(video);
-            eprintln!("volume {v}");
         }
         Action::VolumeDown => {
             let v = p.change_volume(-VOLUME_STEP);
+            video.user_changed_audio.set(true);
             video.volume.set(v);
             sync_volume_widgets(video);
-            eprintln!("volume {v}");
         }
         Action::ToggleMute => {
             p.toggle_mute();
+            video.user_changed_audio.set(true);
             video.muted.set(p.muted());
             sync_volume_widgets(video);
-            eprintln!("muted {}", p.muted());
         }
         _ => {}
     });

@@ -1,12 +1,15 @@
 //! Application CSS from `theme.conf` `[Colors]` (`Settings::readTheme`, used when
 //! `useSystemColorScheme` is off): window and fullscreen background (with `backgroundOpacity`
 //! and compositor blur support), overlays, media controls, audio cover-art card, text,
-//! accent and folder view colors. Also watches `theme.conf` and `mpv/mpv.conf` for live
-//! reloads when wallpaper theme generators (such as `matugen`) update them.
+//! accent and folder view colors. Also watches `theme.conf` and `mpv/mpv.conf` via
+//! event-driven inotify delivery (0 Hz idle wakeups) for live wallpaper theme reloads.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::Path;
-use std::rc::Rc;
-use std::sync::mpsc;
+use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use gtk4 as gtk;
@@ -18,7 +21,22 @@ use qimgv_config::{IniFile, Theme};
 
 use crate::controls::Ui;
 
-const THEME_POLL: Duration = Duration::from_millis(250);
+/// Short debounce after a filesystem write event so multi-write matugen updates coalesce.
+const RELOAD_DEBOUNCE: Duration = Duration::from_millis(60);
+
+static NEXT_THEME_WATCH_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static THEME_WATCH_UIS: RefCell<HashMap<u64, Weak<Ui>>> = RefCell::default();
+}
+
+pub fn unregister_watcher(id: u64) {
+    if id != 0 {
+        THEME_WATCH_UIS.with(|m| {
+            m.borrow_mut().remove(&id);
+        });
+    }
+}
 
 /// Visual options from `[General]` that affect the stylesheet.
 #[derive(Debug, Clone, Copy)]
@@ -39,9 +57,6 @@ impl ThemeProvider {
         let provider = gtk::CssProvider::new();
         provider.load_from_string(&css(theme, options));
         if let Some(display) = gdk::Display::default() {
-            // When `useSystemColorScheme` is off, install above the user stylesheet (800) so
-            // `theme.conf` wins; when it is on, install at application priority so the user's
-            // system/GTK theme provides colors and we supply layout rules only.
             let priority = if options.use_system {
                 gtk::STYLE_PROVIDER_PRIORITY_APPLICATION
             } else {
@@ -164,9 +179,6 @@ pub fn css(theme: &Theme, options: ThemeOptions) -> String {
     let widget = color(&theme.widget, "#252525");
     let border = color(&theme.widget_border, "#2c2c2c");
 
-    // Upstream `ImageViewerV2::onFullscreenModeChanged`: windowed background uses
-    // `backgroundOpacity` (allowing Wayland/Hyprland compositor blur when < 1.0), while
-    // fullscreen stays opaque at `background_fullscreen`.
     let opacity = options.background_opacity.clamp(0.0, 1.0);
     let translucent = opacity < 0.999;
     let bg_windowed = if translucent {
@@ -261,8 +273,8 @@ label.audio-subtitle {{ color: {text}; }}
     )
 }
 
-/// Watches `<config_dir>/theme.conf` and `<config_dir>/mpv/mpv.conf` so wallpaper theme
-/// generators (e.g. `matugen`) update window CSS and mpv's letterbox color live.
+/// Event-driven watcher on `<config_dir>/theme.conf` and `<config_dir>/mpv/mpv.conf`
+/// (0 Hz idle wakeups). Updates CSS and mpv's letterbox color live on wallpaper changes.
 pub fn watch(ui: &Rc<Ui>) {
     if ui.theme.use_system() {
         return;
@@ -272,48 +284,59 @@ pub fn watch(ui: &Rc<Ui>) {
         return;
     }
     let mpv_dir = config_dir.join("mpv");
-    let (tx, rx) = mpsc::channel();
+    let theme_path = config_dir.join("theme.conf");
+    let mpv_conf_path = mpv_dir.join("mpv.conf");
+
+    let watch_id = NEXT_THEME_WATCH_ID.fetch_add(1, Ordering::Relaxed);
+    unregister_watcher(ui.theme_watch_id.replace(watch_id));
+    THEME_WATCH_UIS.with(|m| {
+        m.borrow_mut().insert(watch_id, Rc::downgrade(ui));
+    });
+
+    let scheduled = Arc::new(AtomicBool::new(false));
+    let cb_scheduled = Arc::clone(&scheduled);
+    let cb_theme = theme_path.clone();
+    let cb_mpv_conf = mpv_conf_path.clone();
+    let cb_mpv_dir = mpv_dir.clone();
+
     let Ok(mut watcher) = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-        if let Ok(event) = event {
-            let _ = tx.send(event);
+        let Ok(event) = event else {
+            return;
+        };
+        if !is_write_event(&event.kind) {
+            return;
+        }
+        let relevant = event.paths.iter().any(|p| *p == cb_theme || *p == cb_mpv_conf);
+        if !relevant {
+            return;
+        }
+        if !cb_scheduled.swap(true, Ordering::AcqRel) {
+            let flag = Arc::clone(&cb_scheduled);
+            let tp = cb_theme.clone();
+            let md = cb_mpv_dir.clone();
+            glib::MainContext::default().invoke(move || {
+                glib::timeout_add_local_once(RELOAD_DEBOUNCE, move || {
+                    flag.store(false, Ordering::Release);
+                    THEME_WATCH_UIS.with(|m| {
+                        if let Some(ui) = m.borrow().get(&watch_id).and_then(Weak::upgrade) {
+                            reload_from_disk(&ui, &tp, &md);
+                        }
+                    });
+                });
+            });
         }
     }) else {
+        unregister_watcher(ui.theme_watch_id.replace(0));
         return;
     };
     if watcher.watch(&config_dir, RecursiveMode::NonRecursive).is_err() {
+        unregister_watcher(ui.theme_watch_id.replace(0));
         return;
     }
     if mpv_dir.is_dir() {
         let _ = watcher.watch(&mpv_dir, RecursiveMode::NonRecursive);
     }
     *ui.theme_watcher.borrow_mut() = Some(watcher);
-
-    let weak = Rc::downgrade(ui);
-    let theme_path = config_dir.join("theme.conf");
-    let mpv_conf_path = mpv_dir.join("mpv.conf");
-    glib::timeout_add_local(THEME_POLL, move || {
-        let Some(ui) = weak.upgrade() else {
-            return glib::ControlFlow::Break;
-        };
-        let mut theme_changed = false;
-        let mut mpv_changed = false;
-        for event in rx.try_iter() {
-            if !is_write_event(&event.kind) {
-                continue;
-            }
-            for p in &event.paths {
-                if *p == theme_path {
-                    theme_changed = true;
-                } else if *p == mpv_conf_path {
-                    mpv_changed = true;
-                }
-            }
-        }
-        if theme_changed || mpv_changed {
-            reload_from_disk(&ui, &theme_path, &mpv_dir);
-        }
-        glib::ControlFlow::Continue
-    });
 }
 
 fn is_write_event(kind: &EventKind) -> bool {
@@ -332,7 +355,6 @@ fn reload_from_disk(ui: &Ui, theme_path: &Path, mpv_dir: &Path) {
         .ok();
     if let Some(theme) = &theme {
         ui.theme.reload(theme);
-        eprintln!("theme reloaded from {}", theme_path.display());
     }
     let mpv_bg = qimgv_video::background_color_from_conf(mpv_dir)
         .or_else(|| theme.as_ref().map(|t| color(&t.background, "#1a1a1a")));

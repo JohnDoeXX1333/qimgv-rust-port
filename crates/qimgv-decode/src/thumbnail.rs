@@ -5,22 +5,23 @@
 //! name is `md5(path + size [+ "s" when cropped])` in hex plus `.png`, and the PNG carries
 //! `originalWidth`, `originalHeight` and `lastModified` (file mtime in ms) text chunks. A
 //! cached thumbnail is used only when `lastModified` matches. Thumbnails are written only
-//! when the source is larger than the requested size, as upstream does. Verified against
-//! a real qimgv cache on 2026-11-08: keys and mtimes match.
+//! when the source is larger than the requested size, as upstream does.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::BufWriter;
+use std::io::{self, BufWriter};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
 use md5::{Digest, Md5};
 use qimgv_core::{DecodedImage, ImageDecoder};
 
-use crate::scale::scale_level;
+use crate::scale::scale_level_single_thread;
 
 static TEMP_FRAME_SEQ: AtomicU64 = AtomicU64::new(0);
+static AUDIO_PLACEHOLDERS: OnceLock<Mutex<HashMap<u32, DecodedImage>>> = OnceLock::new();
 
 /// One generated or cached thumbnail.
 #[derive(Debug, Clone)]
@@ -51,14 +52,35 @@ pub fn last_modified_ms(path: &Path) -> Option<i64> {
     Some(ms)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ThumbnailCache {
     dir: PathBuf,
+    dir_created: AtomicBool,
+}
+
+impl Clone for ThumbnailCache {
+    fn clone(&self) -> Self {
+        Self {
+            dir: self.dir.clone(),
+            dir_created: AtomicBool::new(self.dir_created.load(Ordering::Relaxed)),
+        }
+    }
+}
+
+fn collect_png_text(info: &png::Info<'_>) -> HashMap<String, String> {
+    info.uncompressed_latin1_text
+        .iter()
+        .map(|t| (t.keyword.clone(), t.text.clone()))
+        .chain(info.compressed_latin1_text.iter().filter_map(|t| {
+            Some((t.keyword.clone(), t.get_text().ok()?))
+        }))
+        .chain(info.utf8_text.iter().filter_map(|t| Some((t.keyword.clone(), t.get_text().ok()?))))
+        .collect()
 }
 
 impl ThumbnailCache {
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir }
+        Self { dir, dir_created: AtomicBool::new(false) }
     }
 
     /// `<cacheDir or $XDG_CACHE_HOME/qimgv or ~/.cache/qimgv>/thumbnails`.
@@ -85,64 +107,136 @@ impl ThumbnailCache {
     /// Reads a cached thumbnail and its text chunks. Empty or unreadable files (qimgv leaves
     /// some empty files behind) are a miss.
     pub fn read(&self, key: &str) -> Option<(DecodedImage, HashMap<String, String>)> {
+        self.read_if_fresh(key, None)
+    }
+
+    /// Reads a cached thumbnail, rejecting stale `lastModified` entries right after reading
+    /// pre-IDAT PNG headers so stale thumbnails skip full pixel decompression.
+    pub fn read_if_fresh(
+        &self,
+        key: &str,
+        expected_modified: Option<&str>,
+    ) -> Option<(DecodedImage, HashMap<String, String>)> {
         let file = File::open(self.path_for(key)).ok()?;
         let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
         decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
         let mut reader = decoder.read_info().ok()?;
+        if let Some(expected) = expected_modified {
+            if let Some(found) = reader
+                .info()
+                .uncompressed_latin1_text
+                .iter()
+                .find(|t| t.keyword == "lastModified")
+            {
+                if found.text != expected {
+                    return None;
+                }
+            }
+        }
         let mut buf = vec![0; reader.output_buffer_size()?];
         let frame = reader.next_frame(&mut buf).ok()?;
-        let info = reader.info();
-        let text: HashMap<String, String> = info
-            .uncompressed_latin1_text
-            .iter()
-            .map(|t| (t.keyword.clone(), t.text.clone()))
-            .chain(info.compressed_latin1_text.iter().filter_map(|t| {
-                Some((t.keyword.clone(), t.get_text().ok()?))
-            }))
-            .chain(info.utf8_text.iter().filter_map(|t| Some((t.keyword.clone(), t.get_text().ok()?))))
-            .collect();
+        let text = collect_png_text(reader.info());
+        if let Some(expected) = expected_modified {
+            if text.get("lastModified").map(String::as_str) != Some(expected) {
+                return None;
+            }
+        }
         let (w, h) = (frame.width, frame.height);
-        let data = &buf[..frame.buffer_size()];
-        let rgba: Vec<u8> = match frame.color_type {
-            png::ColorType::Rgba => data.to_vec(),
-            png::ColorType::Rgb => data.chunks(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
-            png::ColorType::GrayscaleAlpha => data.chunks(2).flat_map(|p| [p[0], p[0], p[0], p[1]]).collect(),
-            png::ColorType::Grayscale => data.iter().flat_map(|&g| [g, g, g, 255]).collect(),
+        let size = frame.buffer_size();
+        let (rgba, has_alpha) = match frame.color_type {
+            png::ColorType::Rgba => {
+                buf.truncate(size);
+                let alpha = buf.chunks_exact(4).any(|p| p[3] != 255);
+                (buf, alpha)
+            }
+            png::ColorType::Rgb => {
+                let data = &buf[..size];
+                let pixels = (w as usize) * (h as usize);
+                let mut out = vec![255u8; pixels * 4];
+                for (dst, src) in out.chunks_exact_mut(4).zip(data.chunks_exact(3)) {
+                    dst[0] = src[0];
+                    dst[1] = src[1];
+                    dst[2] = src[2];
+                }
+                (out, false)
+            }
+            png::ColorType::GrayscaleAlpha => {
+                let data = &buf[..size];
+                let mut out = Vec::with_capacity((w as usize) * (h as usize) * 4);
+                let mut alpha = false;
+                for p in data.chunks_exact(2) {
+                    if p[1] != 255 {
+                        alpha = true;
+                    }
+                    out.extend_from_slice(&[p[0], p[0], p[0], p[1]]);
+                }
+                (out, alpha)
+            }
+            png::ColorType::Grayscale => {
+                let data = &buf[..size];
+                let mut out = Vec::with_capacity((w as usize) * (h as usize) * 4);
+                for &g in data {
+                    out.extend_from_slice(&[g, g, g, 255]);
+                }
+                (out, false)
+            }
             png::ColorType::Indexed => return None,
         };
-        Some((DecodedImage::from_rgba(w, h, rgba)?, text))
+        Some((DecodedImage::from_rgba_with_alpha(w, h, rgba, has_alpha)?, text))
     }
 
-    /// `saveThumbnail`: PNG with the text chunks, written to a temporary name and renamed
-    /// so a concurrent reader never sees a partial file.
-    pub fn write(&self, key: &str, image: &DecodedImage, text: &[(&str, String)]) -> std::io::Result<()> {
-        fs::create_dir_all(&self.dir)?;
+    /// `saveThumbnail`: PNG with the text chunks, written to a per-call temporary name and
+    /// renamed so concurrent writers never collide and readers never see a partial file.
+    pub fn write(&self, key: &str, image: &DecodedImage, text: &[(&str, String)]) -> io::Result<()> {
+        if !self.dir_created.load(Ordering::Relaxed) {
+            fs::create_dir_all(&self.dir)?;
+            self.dir_created.store(true, Ordering::Relaxed);
+        }
         let final_path = self.path_for(key);
-        let tmp = self.dir.join(format!(".{key}.{}.tmp", std::process::id()));
-        {
-            let file = BufWriter::new(File::create(&tmp)?);
-            let mut encoder = png::Encoder::new(file, image.width(), image.height());
+        let seq = TEMP_FRAME_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = self.dir.join(format!(".{key}.{}.{seq}.tmp", std::process::id()));
+        let write_result = (|| -> io::Result<()> {
+            let file = match File::create(&tmp) {
+                Ok(f) => f,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    fs::create_dir_all(&self.dir)?;
+                    File::create(&tmp)?
+                }
+                Err(e) => return Err(e),
+            };
+            let writer = BufWriter::new(file);
+            let mut encoder = png::Encoder::new(writer, image.width(), image.height());
             encoder.set_color(png::ColorType::Rgba);
             encoder.set_depth(png::BitDepth::Eight);
-            encoder.set_compression(png::Compression::High);
+            encoder.set_compression(png::Compression::Fast);
             for (keyword, value) in text {
                 encoder
                     .add_text_chunk((*keyword).to_owned(), value.clone())
-                    .map_err(std::io::Error::other)?;
+                    .map_err(io::Error::other)?;
             }
-            let mut writer = encoder.write_header().map_err(std::io::Error::other)?;
-            writer.write_image_data(image.rgba()).map_err(std::io::Error::other)?;
+            let mut w = encoder.write_header().map_err(io::Error::other)?;
+            w.write_image_data(image.rgba()).map_err(io::Error::other)?;
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
         }
-        fs::rename(&tmp, &final_path)
+        if let Err(err) = fs::rename(&tmp, &final_path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        Ok(())
     }
 }
 
-/// Extracts one frame through `mpv --o=<png>` at `start` (`30%` for videos, `0` for audio
-/// cover art). Uses a per-call temp file so concurrent thumbnailer threads never collide.
+/// Extracts one frame through `mpv --o=<bmp>` at `start` (`30%` for videos, `0` for audio
+/// cover art). Writes uncompressed BMP to skip 4K PNG compression/decompression overhead in
+/// `/tmp` and passes `--` before the path so `-`-prefixed filenames work.
 fn extract_frame(mpv: &Path, path: &Path, start: &str) -> Result<DecodedImage, String> {
     let seq = TEMP_FRAME_SEQ.fetch_add(1, Ordering::Relaxed);
     let out = std::env::temp_dir().join(format!(
-        "qimgv-rs-frame-{}-{seq}-{}.png",
+        "qimgv-rs-frame-{}-{seq}-{}.bmp",
         std::process::id(),
         cache_key(path, 0, false)
     ));
@@ -157,29 +251,33 @@ fn extract_frame(mpv: &Path, path: &Path, start: &str) -> Result<DecodedImage, S
             "--no-terminal",
         ])
         .arg(format!("--o={}", out.display()))
+        .arg("--")
         .arg(path)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
         .map_err(|e| format!("cannot run {}: {e}", mpv.display()))?;
-    // waitForFinished(8000)
+    // waitForFinished(8000) with short exponential backoff (2ms -> 10ms) to cut tail latency.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    let mut sleep_ms = 2u64;
     while child.try_wait().map_err(|e| e.to_string())?.is_none() {
         if std::time::Instant::now() > deadline {
             let _ = child.kill();
             let _ = child.wait();
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
+        sleep_ms = (sleep_ms + 2).min(10);
     }
     let image = image::open(&out).map_err(|e| format!("no video frame: {e}"));
     let _ = fs::remove_file(&out);
     let rgba = image?.to_rgba8();
-    DecodedImage::from_rgba(rgba.width(), rgba.height(), rgba.into_raw()).ok_or_else(|| "empty frame".to_owned())
+    DecodedImage::from_rgba_with_alpha(rgba.width(), rgba.height(), rgba.into_raw(), false)
+        .ok_or_else(|| "empty frame".to_owned())
 }
 
-/// `createVideoThumbnail`: one frame at 30% through `mpv --o=<png>`, as upstream does with
+/// `createVideoThumbnail`: one frame at 30% through `mpv --o=<bmp>`, as upstream does with
 /// `mpvBinary`.
 fn video_frame(mpv: &Path, path: &Path) -> Result<DecodedImage, String> {
     extract_frame(mpv, path, "30%")
@@ -191,8 +289,15 @@ pub fn audio_cover_art(mpv: &Path, path: &Path) -> Result<DecodedImage, String> 
 }
 
 /// Clean geometric vinyl/disc placeholder thumbnail for audio files without embedded cover art.
+/// Cached per edge size (cloned in O(1) via `Arc`).
 fn audio_placeholder(size: u32) -> DecodedImage {
     let edge = size.max(16);
+    let cache = AUDIO_PLACEHOLDERS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(map) = cache.lock() {
+        if let Some(img) = map.get(&edge) {
+            return img.clone();
+        }
+    }
     let mut rgba = vec![0u8; (edge * edge * 4) as usize];
     let half = (edge as f32 - 1.0) * 0.5;
     let outer_r = edge as f32 * 0.34;
@@ -204,30 +309,25 @@ fn audio_placeholder(size: u32) -> DecodedImage {
             let dx = x as f32 - half;
             let dy = y as f32 - half;
             let dist = (dx * dx + dy * dy).sqrt();
-            // Subtle dark slate tile base
             let (mut r, mut g, mut b) = (28.0f32, 26.0f32, 30.0f32);
-            // Soft outer disc
             let disc = (outer_r + 0.75 - dist).clamp(0.0, 1.0);
             if disc > 0.0 {
                 r += 18.0 * disc;
                 g += 17.0 * disc;
                 b += 20.0 * disc;
             }
-            // Subtle groove ring
             let groove = (1.2 - (dist - groove_r).abs()).clamp(0.0, 1.0);
             if groove > 0.0 {
                 r += 24.0 * groove;
                 g += 22.0 * groove;
                 b += 24.0 * groove;
             }
-            // Inner label ring
             let label = (inner_r + 0.75 - dist).clamp(0.0, 1.0);
             if label > 0.0 {
                 r += 54.0 * label;
                 g += 48.0 * label;
                 b += 42.0 * label;
             }
-            // Center spindle hole
             let hole = (hole_r + 0.75 - dist).clamp(0.0, 1.0);
             if hole > 0.0 {
                 r = r * (1.0 - hole) + 24.0 * hole;
@@ -241,7 +341,13 @@ fn audio_placeholder(size: u32) -> DecodedImage {
             rgba[idx + 3] = 255;
         }
     }
-    DecodedImage::from_rgba(edge, edge, rgba).expect("placeholder dimensions match")
+    let img = DecodedImage::from_rgba_with_alpha(edge, edge, rgba, false).expect("placeholder dimensions match");
+    if let Ok(mut map) = cache.lock() {
+        if map.len() < 16 {
+            map.insert(edge, img.clone());
+        }
+    }
+    img
 }
 
 /// `ThumbnailerRunnable::generate`. Videos and audio cover art need the mpv binary
@@ -257,13 +363,12 @@ pub fn thumbnail(
 ) -> Result<Thumbnail, String> {
     let key = cache_key(path, size, crop);
     let modified = last_modified_ms(path).ok_or_else(|| format!("cannot stat {}", path.display()))?;
-    if let Some((image, text)) = cache.and_then(|c| c.read(&key)) {
-        if text.get("lastModified").map(String::as_str) == Some(modified.to_string().as_str()) {
-            let dim = |k: &str| text.get(k).and_then(|v| v.parse().ok()).unwrap_or(0);
-            let (ow, oh) = (dim("originalWidth"), dim("originalHeight"));
-            let suffix = text.get("label").cloned().unwrap_or_default();
-            return Ok(Thumbnail { image, original_width: ow, original_height: oh, label: format!("{ow}x{oh}{suffix}") });
-        }
+    let modified_str = modified.to_string();
+    if let Some((image, text)) = cache.and_then(|c| c.read_if_fresh(&key, Some(&modified_str))) {
+        let dim = |k: &str| text.get(k).and_then(|v| v.parse().ok()).unwrap_or(0);
+        let (ow, oh) = (dim("originalWidth"), dim("originalHeight"));
+        let suffix = text.get("label").cloned().unwrap_or_default();
+        return Ok(Thumbnail { image, original_width: ow, original_height: oh, label: format!("{ow}x{oh}{suffix}") });
     }
     if qimgv_core::is_audio_path(path) {
         let ext = path
@@ -280,7 +385,7 @@ pub fn thumbnail(
                     let text = vec![
                         ("originalWidth", ow.to_string()),
                         ("originalHeight", oh.to_string()),
-                        ("lastModified", modified.to_string()),
+                        ("lastModified", modified_str),
                         ("label", suffix.clone()),
                     ];
                     if let Err(error) = cache.write(&key, &image, &text) {
@@ -298,20 +403,25 @@ pub fn thumbnail(
         });
     }
     let video = qimgv_core::is_video_path(path);
-    let full = if video {
-        video_frame(mpv.ok_or("video thumbnails need mpv")?, path)?
+    let (full, ow, oh) = if video {
+        let f = video_frame(mpv.ok_or("video thumbnails need mpv")?, path)?;
+        let (ow, oh) = (f.width(), f.height());
+        (f, ow, oh)
+    } else if let Some(fast) = crate::formats::decode_thumbnail_fast(path, size, limit_bytes) {
+        fast.map_err(|e| e.to_string())?
     } else {
-        crate::StaticDecoder::new().decode(path, limit_bytes).map_err(|e| e.to_string())?
+        let f = crate::StaticDecoder::new().decode(path, limit_bytes).map_err(|e| e.to_string())?;
+        let (ow, oh) = (f.width(), f.height());
+        (f, ow, oh)
     };
     let suffix = if video { " [v]" } else { "" };
-    let (ow, oh) = (full.width(), full.height());
     let image = fit(&full, size, crop);
     if let Some(cache) = cache {
         if ow > size || oh > size {
             let mut text = vec![
                 ("originalWidth", ow.to_string()),
                 ("originalHeight", oh.to_string()),
-                ("lastModified", modified.to_string()),
+                ("lastModified", modified_str),
             ];
             if video {
                 text.push(("label", suffix.to_owned()));
@@ -325,13 +435,14 @@ pub fn thumbnail(
 }
 
 /// `QSize::scaled(size, size, KeepAspectRatio)` or, with `crop`, `KeepAspectRatioByExpanding`
-/// plus a centered `size` x `size` clip; Qt smooth scaling (level 1).
+/// plus a centered `size` x `size` clip; Qt smooth scaling (level 1), single-threaded so
+/// concurrent thumbnailer workers do not oversubscribe CPU cores.
 fn fit(image: &DecodedImage, size: u32, crop: bool) -> DecodedImage {
     let (w, h) = (f64::from(image.width()), f64::from(image.height()));
     let s = f64::from(size);
     let ratio = if crop { (s / w).max(s / h) } else { (s / w).min(s / h) };
     let (sw, sh) = (((w * ratio).round() as u32).max(1), ((h * ratio).round() as u32).max(1));
-    let scaled = scale_level(image, sw, sh, 1);
+    let scaled = scale_level_single_thread(image, sw, sh, 1);
     if !crop {
         return scaled;
     }

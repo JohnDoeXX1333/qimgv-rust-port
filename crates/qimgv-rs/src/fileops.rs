@@ -6,6 +6,7 @@
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use gtk4 as gtk;
 use gtk::gdk;
@@ -16,6 +17,8 @@ use gtk::prelude::*;
 use qimgv_fileops as ops;
 
 use crate::controls::Ui;
+
+static CLIPBOARD_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Transfer {
@@ -251,6 +254,17 @@ pub fn rename_dialog(ui: &Rc<Ui>) {
             entry.select_region(0, stem as i32);
         });
     });
+    let esc = gtk::EventControllerKey::new();
+    let esc_close = dialog.clone();
+    esc.connect_key_pressed(move |_, key, _, _| {
+        if key == gdk::Key::Escape {
+            esc_close.close();
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
+    dialog.add_controller(esc);
     let (ui, close) = (ui.clone(), dialog.clone());
     entry.connect_activate(move |entry| {
         let new_name = entry.text().to_string();
@@ -259,17 +273,20 @@ pub fn rename_dialog(ui: &Rc<Ui>) {
             return;
         }
         match ops::rename_file(&path, &new_name) {
-            Ok(dest) => {
+            Ok(_dest) => {
                 {
                     let mut state = ui.state.borrow_mut();
+                    state.cache.remove(&path);
+                    state.frames.remove(&path);
                     if let Some(model) = state.model.as_mut() {
                         let _ = model.refresh();
                         model.select_name(&new_name);
                     }
                 }
+                ui.thumbs.invalidate(&path);
+                crate::navigation::reset_shuffle(&ui);
                 crate::sync_paths(&ui);
                 crate::reload_current(&ui);
-                eprintln!("renamed to {}", dest.display());
             }
             Err(error) => crate::show_status(&ui.status, &error.to_string()),
         }
@@ -341,8 +358,14 @@ pub fn paste(ui: &Rc<Ui>) {
             }
         }
         if let Ok(Some(texture)) = clipboard.read_texture_future().await {
-            let path = std::env::temp_dir().join(format!("qimgv-rs-clipboard-{}.png", std::process::id()));
+            let seq = CLIPBOARD_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "qimgv-rs-clipboard-{}-{seq}.png",
+                std::process::id()
+            ));
             if texture.save_to_png(&path).is_ok() {
+                ui.state.borrow_mut().cache.remove(&path);
+                ui.state.borrow_mut().frames.remove(&path);
                 crate::open_path(&ui, &path);
                 return;
             }

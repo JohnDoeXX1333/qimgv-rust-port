@@ -1,15 +1,14 @@
 //! Directory scan and index navigation for the qimgv Rust port.
 //!
-//! M1 covers what the minimal viewer needs: list the files the decoder accepts, skip hidden
-//! names, order them the way upstream does, and step forward and back without wrapping. Hidden
-//! file toggling, sort modes, watching, folder view and the thumbnail panel belong to M4.
+//! Zero-allocation strict-weak-ordering natural comparator, `d_type`-first directory scanning
+//! (skipping `statx` syscalls for regular files in name-sort mode and for unsupported
+//! extensions), lightweight subdirectory-only sibling lookup, and absolute path normalization.
 
 use std::cmp::Ordering;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use qimgv_core::{DirectoryEntry, DirectoryError, DirectorySource};
-
 
 /// Listing and ordering settings: `sortingMode`, `sortFolders`, `showHiddenFiles`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -18,7 +17,7 @@ pub struct ListOptions {
     pub sorting_mode: i32,
     pub sort_folders: bool,
     pub show_hidden: bool,
-    /// List video files too (`videoPlayback`).
+    /// List video/audio files too (`videoPlayback`).
     pub video: bool,
 }
 
@@ -36,11 +35,7 @@ pub fn list_directory(directory: &Path) -> Result<Vec<DirectoryEntry>, Directory
 
 /// `DirectoryManager::loadEntryList` and `sortEntryLists`
 /// (`upstream/qimgv/components/directorymanager/directorymanager.cpp:311-396`): files and
-/// subdirectories, each sorted by `compareFunction`. Name modes use `QCollator` numeric
-/// order on the full path, here the case-insensitive natural comparison. Subdirectories
-/// carry no size or time upstream, so size and time modes leave them in path order (a
-/// deterministic stand-in for upstream's unspecified order); `sortFolders=false` always uses
-/// path order. Equal sizes or times fall back to path order.
+/// subdirectories, each sorted by `compareFunction`.
 pub fn scan(
     directory: &Path,
     options: &ListOptions,
@@ -54,6 +49,7 @@ pub fn scan(
         path: directory.to_path_buf(),
         message: error.to_string(),
     })?;
+    let need_stat_for_sort = matches!(options.sorting_mode, 2..=5);
     let mut files = Vec::new();
     let mut dirs = Vec::new();
     for item in read.flatten() {
@@ -62,38 +58,87 @@ pub fn scan(
             continue;
         }
         let path = item.path();
-        let Ok(meta) = fs::metadata(&path) else {
-            continue;
+        // Use d_type from getdents64 (0 syscalls on Linux) to avoid stat() on unsupported
+        // files and, in name-sort modes, on regular files altogether.
+        let ft = item.file_type().ok();
+        let (is_dir, is_file) = match ft {
+            Some(ft) if ft.is_dir() => (true, false),
+            Some(ft) if ft.is_file() => (false, true),
+            _ => match fs::metadata(&path) {
+                Ok(meta) => (meta.is_dir(), meta.is_file()),
+                Err(_) => continue,
+            },
         };
-        if meta.is_dir() {
+        if is_dir {
             dirs.push(DirectoryEntry::new(path, name));
-        } else if meta.is_file()
+        } else if is_file
             && (is_supported_name(&name) || (options.video && qimgv_core::is_media_path(Path::new(&name))))
         {
+            let (size, modified) = if need_stat_for_sort {
+                let Ok(meta) = fs::metadata(&path) else {
+                    continue;
+                };
+                (meta.len(), meta.modified().unwrap_or(std::time::UNIX_EPOCH))
+            } else {
+                (0, std::time::UNIX_EPOCH)
+            };
             files.push(Scanned {
                 entry: DirectoryEntry::new(path, name),
-                size: meta.len(),
-                modified: meta.modified().unwrap_or(std::time::UNIX_EPOCH),
+                size,
+                modified,
             });
         }
     }
-    let by_path = |a: &DirectoryEntry, b: &DirectoryEntry| {
-        natural_cmp(&a.path().to_string_lossy(), &b.path().to_string_lossy())
-    };
+    // All entries share `directory`, so comparing `entry.name()` produces the identical order
+    // without re-scanning the shared directory prefix on every comparison.
+    let by_name = |a: &DirectoryEntry, b: &DirectoryEntry| natural_cmp(a.name(), b.name());
     files.sort_by(|a, b| {
         let primary = match options.sorting_mode {
-            1 => by_path(&b.entry, &a.entry),
+            1 => by_name(&b.entry, &a.entry),
             2 => a.size.cmp(&b.size),
             3 => b.size.cmp(&a.size),
             4 => a.modified.cmp(&b.modified),
             5 => b.modified.cmp(&a.modified),
-            _ => by_path(&a.entry, &b.entry),
+            _ => by_name(&a.entry, &b.entry),
         };
-        primary.then_with(|| by_path(&a.entry, &b.entry))
+        primary.then_with(|| by_name(&a.entry, &b.entry))
     });
     let dirs_descending = options.sort_folders && options.sorting_mode == 1;
-    dirs.sort_by(|a, b| if dirs_descending { by_path(b, a) } else { by_path(a, b) });
+    dirs.sort_by(|a, b| if dirs_descending { by_name(b, a) } else { by_name(a, b) });
     Ok((files.into_iter().map(|s| s.entry).collect(), dirs))
+}
+
+/// Lightweight subdirectory-only scan for `sibling_directory`: skips all regular files and
+/// avoids `stat()` on non-symlink entries.
+fn scan_subdirs(directory: &Path, options: &ListOptions) -> Result<Vec<DirectoryEntry>, DirectoryError> {
+    let read = fs::read_dir(directory).map_err(|error| DirectoryError::Io {
+        path: directory.to_path_buf(),
+        message: error.to_string(),
+    })?;
+    let mut dirs = Vec::new();
+    for item in read.flatten() {
+        let name = item.file_name().to_string_lossy().into_owned();
+        if !options.show_hidden && name.starts_with('.') {
+            continue;
+        }
+        let is_dir = match item.file_type().ok() {
+            Some(ft) if ft.is_dir() => true,
+            Some(ft) if ft.is_file() => false,
+            _ => fs::metadata(item.path()).is_ok_and(|m| m.is_dir()),
+        };
+        if is_dir {
+            dirs.push(DirectoryEntry::new(item.path(), name));
+        }
+    }
+    let dirs_descending = options.sort_folders && options.sorting_mode == 1;
+    dirs.sort_by(|a, b| {
+        if dirs_descending {
+            natural_cmp(b.name(), a.name())
+        } else {
+            natural_cmp(a.name(), b.name())
+        }
+    });
+    Ok(dirs)
 }
 
 /// True when the file name carries an extension the decoders accept.
@@ -101,26 +146,37 @@ pub fn is_supported_name(name: &str) -> bool {
     qimgv_core::is_image_path(Path::new(name))
 }
 
-/// Case-insensitive natural comparison with numeric runs compared by value.
+/// Zero-allocation case-insensitive natural comparison with numeric runs compared by value
+/// and a strict weak ordering guarantee (handles leading zeros and equal-value ties
+/// transitively so `slice::sort_by` never panics).
 pub fn natural_cmp(left: &str, right: &str) -> Ordering {
-    let left_chars: Vec<char> = left.chars().collect();
-    let right_chars: Vec<char> = right.chars().collect();
-    let mut i = 0;
-    let mut j = 0;
-    while i < left_chars.len() && j < right_chars.len() {
-        let a = left_chars[i];
-        let b = right_chars[j];
+    let lb = left.as_bytes();
+    let rb = right.as_bytes();
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < lb.len() && j < rb.len() {
+        let a = lb[i];
+        let b = rb[j];
         if a.is_ascii_digit() && b.is_ascii_digit() {
-            let (a_value, a_next) = number_at(&left_chars, i);
-            let (b_value, b_next) = number_at(&right_chars, j);
-            match a_value.cmp(&b_value) {
+            let (a_start, mut a_end) = (i, i);
+            while a_end < lb.len() && lb[a_end].is_ascii_digit() {
+                a_end += 1;
+            }
+            let (b_start, mut b_end) = (j, j);
+            while b_end < rb.len() && rb[b_end].is_ascii_digit() {
+                b_end += 1;
+            }
+            // Strip leading zeros to compare arbitrary-length unsigned integers without overflow.
+            let a_trim = trim_leading_zeros(&lb[a_start..a_end]);
+            let b_trim = trim_leading_zeros(&rb[b_start..b_end]);
+            match a_trim.len().cmp(&b_trim.len()).then_with(|| a_trim.cmp(b_trim)) {
                 Ordering::Equal => {
-                    i = a_next;
-                    j = b_next;
+                    i = a_end;
+                    j = b_end;
                 }
                 other => return other,
             }
-        } else {
+        } else if a < 0x80 && b < 0x80 {
             match a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()) {
                 Ordering::Equal => {
                     i += 1;
@@ -128,22 +184,35 @@ pub fn natural_cmp(left: &str, right: &str) -> Ordering {
                 }
                 other => return other,
             }
+        } else {
+            let ac = left[i..].chars().next().expect("valid utf-8 boundary");
+            let bc = right[j..].chars().next().expect("valid utf-8 boundary");
+            match ac.to_ascii_lowercase().cmp(&bc.to_ascii_lowercase()) {
+                Ordering::Equal => {
+                    i += ac.len_utf8();
+                    j += bc.len_utf8();
+                }
+                other => return other,
+            }
         }
     }
-    left_chars.len().cmp(&right_chars.len())
+    // Compare remaining unconsumed bytes first, then exact tie-breaker for strict total order.
+    (lb.len() - i)
+        .cmp(&(rb.len() - j))
+        .then_with(|| left.cmp(right))
 }
 
-/// Parses the digit run starting at `start`, returning its value and the index after it.
-fn number_at(chars: &[char], start: usize) -> (u128, usize) {
-    let mut value: u128 = 0;
-    let mut index = start;
-    while index < chars.len() && chars[index].is_ascii_digit() {
-        value = value
-            .saturating_mul(10)
-            .saturating_add(u128::from(chars[index].to_digit(10).unwrap_or(0)));
-        index += 1;
+#[inline]
+fn trim_leading_zeros(digits: &[u8]) -> &[u8] {
+    let mut k = 0;
+    while k < digits.len() && digits[k] == b'0' {
+        k += 1;
     }
-    (value, index)
+    &digits[k..]
+}
+
+fn normalize_dir(directory: &Path) -> PathBuf {
+    std::path::absolute(directory).unwrap_or_else(|_| directory.to_path_buf())
 }
 
 /// A directory listing plus the index of the current file.
@@ -163,10 +232,11 @@ impl DirectoryModel {
     }
 
     pub fn open_with(directory: &Path, options: &ListOptions) -> Result<Self, DirectoryError> {
-        let (entries, dirs) = scan(directory, options)?;
+        let directory = normalize_dir(directory);
+        let (entries, dirs) = scan(&directory, options)?;
         let index = (!entries.is_empty()).then_some(0);
         Ok(Self {
-            directory: directory.to_path_buf(),
+            directory,
             options: *options,
             entries,
             dirs,
@@ -184,12 +254,13 @@ impl DirectoryModel {
     }
 
     pub fn open_at_with(path: &Path, options: &ListOptions) -> Result<Self, DirectoryError> {
-        let directory = path
+        let abs_path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        let directory = abs_path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."));
-        let name = path
+            .unwrap_or_else(|| normalize_dir(Path::new(".")));
+        let name = abs_path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .ok_or_else(|| DirectoryError::Io {
@@ -198,13 +269,13 @@ impl DirectoryModel {
             })?;
         let mut model = Self::open_with(&directory, options)?;
         if !model.select_name(&name) {
-            if !path.is_file() {
+            if !abs_path.is_file() {
                 return Err(DirectoryError::Io {
                     path: path.to_path_buf(),
                     message: "not a file".to_owned(),
                 });
             }
-            model.insert_forced(path.to_path_buf(), name);
+            model.insert_forced(abs_path, name);
         }
         Ok(model)
     }
@@ -230,7 +301,7 @@ impl DirectoryModel {
     }
 
     /// Moves to the next entry. Stops at the end, which is upstream's default
-    /// `folderEndAction=0` behavior; looping and adjacent-directory moves arrive in M4.
+    /// `folderEndAction=0` behavior.
     pub fn next_entry(&mut self) -> Option<&DirectoryEntry> {
         let index = self.index?;
         if index + 1 < self.entries.len() {
@@ -303,7 +374,7 @@ impl DirectoryModel {
     /// (`upstream/qimgv/core.cpp:1299-1347`).
     pub fn sibling_directory(&self, forward: bool) -> Option<PathBuf> {
         let parent = self.directory.parent()?;
-        let (_, siblings) = scan(parent, &self.options).ok()?;
+        let siblings = scan_subdirs(parent, &self.options).ok()?;
         let position = siblings.iter().position(|d| d.path() == self.directory)?;
         let target = if forward { position.checked_add(1)? } else { position.checked_sub(1)? };
         siblings.get(target).map(|d| d.path().to_path_buf())
@@ -345,8 +416,6 @@ impl DirectoryModel {
         let position = self
             .entries
             .partition_point(|existing| natural_cmp(existing.name(), entry.name()) == Ordering::Less);
-        // Forced entries keep name order even in size or time modes; upstream inserts with
-        // the active comparator (`forceInsertFileEntry`).
         self.entries.insert(position, entry);
         self.index = Some(position);
     }
@@ -425,5 +494,28 @@ impl Randomizer {
 impl DirectorySource for DirectoryModel {
     fn list(&self, directory: &Path) -> Result<Vec<DirectoryEntry>, DirectoryError> {
         list_directory(directory)
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn natural_cmp_is_strict_total_order() {
+        let items = ["/d/1a", "/d/01", "/d/1b", "001", "1a", "1", "01", "2", "10", "a1", "A1", "a01"];
+        for &a in &items {
+            assert_eq!(natural_cmp(a, a), Ordering::Equal);
+            for &b in &items {
+                assert_eq!(natural_cmp(a, b), natural_cmp(b, a).reverse(), "{a} vs {b}");
+                for &c in &items {
+                    if natural_cmp(a, b) != Ordering::Greater && natural_cmp(b, c) != Ordering::Greater {
+                        assert_ne!(natural_cmp(a, c), Ordering::Greater, "transitivity: {a} <= {b} <= {c}");
+                    }
+                }
+            }
+        }
+        let mut sorted = items.to_vec();
+        sorted.sort_by(|a, b| natural_cmp(a, b));
     }
 }

@@ -125,15 +125,18 @@ fn control(field: Field) -> (gtk::Widget, Control) {
         Kind::Int(v, lo, hi) => {
             let w = gtk::SpinButton::with_range(f64::from(lo), f64::from(hi), 1.0);
             w.set_value(f64::from(v));
+            // Read initial back from the clamped widget so out-of-range keys are not silently
+            // overwritten on Save when untouched.
+            let initial = Value::Int(w.value() as i64);
             let r = w.clone();
-            (w.upcast(), Control { key, initial: Value::Int(i64::from(v)), read: Box::new(move || Value::Int(r.value() as i64)) })
+            (w.upcast(), Control { key, initial, read: Box::new(move || Value::Int(r.value() as i64)) })
         }
         Kind::Float(v, lo, hi, step) => {
             let w = gtk::SpinButton::with_range(lo, hi, step);
             w.set_digits(2);
             w.set_value(v);
+            let initial = Value::Float((w.value() * 100.0).round() / 100.0);
             let r = w.clone();
-            let initial = Value::Float((v * 100.0).round() / 100.0);
             (w.upcast(), Control { key, initial, read: Box::new(move || Value::Float((r.value() * 100.0).round() / 100.0)) })
         }
         Kind::Text(v) => {
@@ -158,9 +161,13 @@ pub fn open(ui: &Rc<Ui>) {
         .build();
     let notebook = gtk::Notebook::new();
     let mut controls = Vec::new();
-    let current_settings = qimgv_config::Config::load(&ui.config_dir)
-        .map(|c| c.settings)
-        .unwrap_or_else(|_| ui.settings.clone());
+    let current_settings = match qimgv_config::Config::load(&ui.config_dir) {
+        Ok(c) => {
+            ui.config_read_at.set(c.read_at);
+            c.settings
+        }
+        Err(_) => ui.settings.clone(),
+    };
     for (title, fields) in pages(&current_settings) {
         let grid = gtk::Grid::builder().row_spacing(8).column_spacing(24).margin_top(12).margin_bottom(12).margin_start(16).margin_end(16).build();
         for (row, field) in fields.into_iter().enumerate() {

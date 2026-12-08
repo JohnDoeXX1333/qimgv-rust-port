@@ -119,6 +119,9 @@ pub fn hide(ui: &Ui) {
 /// `contextMenu`: show the menu at the pointer (or the view center), kept inside the
 /// window; a second press closes it.
 pub fn show(ui: &Rc<Ui>) {
+    if crate::folder_mode(ui) {
+        return;
+    }
     if is_open(ui) {
         hide(ui);
         return;
@@ -140,13 +143,15 @@ pub fn show(ui: &Rc<Ui>) {
     // The real size is known after the first layout; keep the menu inside the window.
     let menu = ui.menu.clone();
     menu.add_tick_callback(move |menu, _| {
+        if !menu.is_visible() {
+            return glib::ControlFlow::Break;
+        }
         let (mw, mh) = (f64::from(menu.width()), f64::from(menu.height()));
         if mh <= 1.0 {
             return glib::ControlFlow::Continue;
         }
         menu.set_margin_start(x.min(w - mw).max(0.0) as i32);
         menu.set_margin_top(y.min(h - mh).max(0.0) as i32);
-        eprintln!("context menu at {},{} size {mw}x{mh}", menu.margin_start(), menu.margin_top());
         glib::ControlFlow::Break
     });
 }

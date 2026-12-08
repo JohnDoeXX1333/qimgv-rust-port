@@ -1,8 +1,10 @@
 //! Folder view grid (`FolderGridView`) and thumbnail panel (`MainPanel` thumbnail strip).
 //! Both are virtualized GTK list widgets over one `StringList` of paths; only visible
-//! items exist as widgets, and thumbnails are requested when an item is bound.
+//! items exist as widgets. RAM-cached thumbnails paint synchronously on bind (0 ms, 0 timers);
+//! cache misses debounce 40 ms so GTK's layout-time over-mapping never queues off-screen tiles.
 
-use std::path::PathBuf;
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gtk4 as gtk;
@@ -17,6 +19,7 @@ pub struct ThumbList {
     pub scroller: gtk::ScrolledWindow,
     pub view: gtk::Widget,
     pub selection: gtk::SingleSelection,
+    pending_attach: Rc<RefCell<Option<gtk::TickCallbackId>>>,
 }
 
 /// What one list displays and how big.
@@ -59,10 +62,14 @@ pub fn build(thumbs: &Rc<Thumbnails>, style: ListStyle) -> ThumbList {
             cell.append(&info);
         }
         // GTK binds list items that never reach the screen, and a GridView maps up to ~2000
-        // cells for an instant while it lays out (measured on GTK 4.24.1). Thumbnails are
-        // requested only for pictures still mapped 40 ms after mapping.
+        // cells for an instant while it lays out. Paint RAM cache hits immediately; debounce
+        // only misses for 40 ms.
         let thumbs = setup_thumbs.clone();
-        picture.connect_map(move |picture| request_soon(&thumbs, picture, style));
+        picture.connect_map(move |picture| {
+            if !try_apply_cached(&thumbs, picture, style) {
+                request_soon(&thumbs, picture, style);
+            }
+        });
         item.set_child(Some(&cell));
     });
     let bind_thumbs = thumbs.clone();
@@ -76,14 +83,19 @@ pub fn build(thumbs: &Rc<Thumbnails>, style: ListStyle) -> ThumbList {
         };
         let picture = cell.first_child().and_downcast::<gtk::Picture>().expect("picture");
         picture.set_widget_name(&path);
-        picture.set_paintable(None::<&gtk::gdk::Paintable>);
         if let Some(name) = picture.next_sibling().and_downcast::<gtk::Label>() {
-            let file = std::path::Path::new(path.as_str()).file_name();
+            let file = Path::new(path.as_str()).file_name();
             name.set_text(&file.map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
             if let Some(info) = name.next_sibling().and_downcast::<gtk::Label>() {
                 info.set_widget_name(&path);
-                info.set_text("");
             }
+        }
+        if try_apply_cached(&bind_thumbs, &picture, style) {
+            return;
+        }
+        picture.set_paintable(None::<&gtk::gdk::Paintable>);
+        if let Some(info) = info_label_for(&picture) {
+            info.set_text("");
         }
         if picture.is_mapped() {
             request_soon(&bind_thumbs, &picture, style);
@@ -110,8 +122,6 @@ pub fn build(thumbs: &Rc<Thumbnails>, style: ListStyle) -> ThumbList {
         scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
         scroller.set_vexpand(true);
     } else {
-        // A strip with no model has no natural size, and the model is attached only once
-        // the strip is allocated, so its thickness is fixed: thumbnail plus labels.
         let thickness = style.size + if style.show_name { 48 } else { 12 };
         if style.horizontal {
             scroller.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
@@ -122,28 +132,61 @@ pub fn build(thumbs: &Rc<Thumbnails>, style: ListStyle) -> ThumbList {
         }
     }
     scroller.set_child(Some(&view));
-    ThumbList { scroller, view, selection }
+    ThumbList {
+        scroller,
+        view,
+        selection,
+        pending_attach: Rc::default(),
+    }
 }
 
 impl ThumbList {
+    fn cancel_pending_attach(&self) {
+        if let Some(id) = self.pending_attach.borrow_mut().take() {
+            id.remove();
+        }
+    }
+
     /// Gives the list `model` once it has a real allocation, then selects `index`.
     pub fn attach(&self, model: &gtk::StringList, index: Option<u32>) {
-        let (selection, model, this_view) = (self.selection.clone(), model.clone(), self.view.clone());
-        let list = ThumbList { scroller: self.scroller.clone(), view: self.view.clone(), selection: self.selection.clone() };
-        this_view.add_tick_callback(move |view, _| {
+        self.cancel_pending_attach();
+        if self.view.width() > 1 && self.view.height() > 1 {
+            self.selection.set_model(Some(model));
+            if let Some(index) = index {
+                self.select(index);
+            }
+            return;
+        }
+        let (selection, model, this_view, pending) = (
+            self.selection.clone(),
+            model.clone(),
+            self.view.clone(),
+            self.pending_attach.clone(),
+        );
+        let scroller = self.scroller.clone();
+        let tick_id = this_view.add_tick_callback(move |view, _| {
             if view.width() <= 1 || view.height() <= 1 {
                 return glib::ControlFlow::Continue;
             }
+            pending.borrow_mut().take();
             selection.set_model(Some(&model));
             if let Some(index) = index {
+                let list = ThumbList {
+                    scroller: scroller.clone(),
+                    view: view.clone(),
+                    selection: selection.clone(),
+                    pending_attach: pending.clone(),
+                };
                 list.select(index);
             }
             glib::ControlFlow::Break
         });
+        *self.pending_attach.borrow_mut() = Some(tick_id);
     }
 
-    /// Drops the model so hidden lists hold no item widgets.
+    /// Drops the model so hidden lists hold no item widgets and cancels any queued attach.
     pub fn detach(&self) {
+        self.cancel_pending_attach();
         self.selection.set_model(None::<&gio::ListModel>);
     }
 
@@ -177,6 +220,34 @@ impl ThumbList {
     }
 }
 
+fn info_label_for(picture: &gtk::Picture) -> Option<gtk::Label> {
+    picture
+        .next_sibling()
+        .and_then(|name| name.next_sibling())
+        .and_downcast::<gtk::Label>()
+}
+
+fn thumb_size(picture: &gtk::Picture, style: ListStyle) -> u32 {
+    (style.size * picture.scale_factor().max(1)) as u32
+}
+
+/// Immediately applies an already-resident thumbnail texture (0 ms, 0 timers).
+fn try_apply_cached(thumbs: &Thumbnails, picture: &gtk::Picture, style: ListStyle) -> bool {
+    let path = picture.widget_name();
+    if path.is_empty() || path.as_str() == "GtkPicture" {
+        return false;
+    }
+    let size = thumb_size(picture, style);
+    if let Some((texture, text)) = thumbs.try_cached(Path::new(path.as_str()), size, style.crop) {
+        picture.set_paintable(Some(&texture));
+        if let Some(info) = info_label_for(picture) {
+            info.set_text(&text);
+        }
+        return true;
+    }
+    false
+}
+
 fn request_soon(thumbs: &Rc<Thumbnails>, picture: &gtk::Picture, style: ListStyle) {
     let (thumbs, weak, tag) = (thumbs.clone(), picture.downgrade(), picture.widget_name());
     glib::timeout_add_local_once(std::time::Duration::from_millis(40), move || {
@@ -194,13 +265,8 @@ fn request(thumbs: &Rc<Thumbnails>, picture: &gtk::Picture, style: ListStyle) {
     if path.is_empty() || path.as_str() == "GtkPicture" {
         return;
     }
-    let info = picture
-        .next_sibling()
-        .and_then(|name| name.next_sibling())
-        .and_downcast::<gtk::Label>();
-    // Device pixels at the integer scale, the size qimgv uses for its cache keys
-    // (140 * 2 = 280 on this display).
-    let size = (style.size * picture.scale_factor().max(1)) as u32;
+    let info = info_label_for(picture);
+    let size = thumb_size(picture, style);
     thumbs.bind(PathBuf::from(path.as_str()), size, style.crop, picture, info.as_ref());
 }
 

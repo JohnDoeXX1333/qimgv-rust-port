@@ -221,3 +221,10 @@ fn randomizer_walks_a_shuffled_order() {
         assert!(seen.iter().all(|s| *s), "seed {seed}");
     }
 }
+
+#[test]
+fn relative_dot_path_normalizes_to_absolute_directory() {
+    let model = DirectoryModel::open(Path::new(".")).unwrap();
+    assert!(model.directory().is_absolute(), "expected absolute dir, got {:?}", model.directory());
+    assert!(model.directory().parent().is_some());
+}

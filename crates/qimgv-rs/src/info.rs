@@ -2,7 +2,12 @@
 //! autohiding. Formats follow `MW::onInfoUpdated` (`upstream/qimgv/gui/mainwindow.cpp:
 //! 798-850`), `ViewerWidget::onScaleChanged` and `hideCursorTimed`
 //! (`upstream/qimgv/gui/viewers/viewerwidget.cpp:143-155,377-410`).
+//!
+//! Caches file-size stat and EXIF overlay contents per path so toggling lock/shuffle/slideshow
+//! performs zero filesystem I/O and zero widget rebuilds.
 
+use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -24,6 +29,8 @@ pub struct InfoWidgets {
     pub info_bar: gtk::Label,
     pub exif: gtk::Grid,
     pub zoom: gtk::Label,
+    cached_size: RefCell<Option<(PathBuf, String)>>,
+    cached_exif_path: RefCell<Option<Option<PathBuf>>>,
 }
 
 impl InfoWidgets {
@@ -49,7 +56,13 @@ impl InfoWidgets {
         zoom.set_margin_end(16);
         zoom.set_margin_bottom(16);
         zoom.set_visible(false);
-        Self { info_bar, exif, zoom }
+        Self {
+            info_bar,
+            exif,
+            zoom,
+            cached_size: RefCell::new(None),
+            cached_exif_path: RefCell::new(None),
+        }
     }
 
     pub fn add_to(&self, overlay: &gtk::Overlay) {
@@ -57,6 +70,12 @@ impl InfoWidgets {
         overlay.add_overlay(&self.exif);
         overlay.add_overlay(&self.zoom);
     }
+}
+
+/// Drops cached file-size and EXIF overlay state (called on save, reload, or external writes).
+pub fn invalidate_cache(ui: &Ui) {
+    ui.info.cached_size.borrow_mut().take();
+    ui.info.cached_exif_path.borrow_mut().take();
 }
 
 /// en_US digit grouping of a non-negative integer: 1023 -> "1,023".
@@ -88,6 +107,22 @@ pub fn format_data_size(bytes: u64) -> String {
     format!("{}.{} {}", group(tenths / 10), tenths % 10, units[unit])
 }
 
+fn file_size_text(ui: &Ui, path: Option<&std::path::Path>) -> String {
+    let Some(path) = path else {
+        return String::new();
+    };
+    if let Some((cached_path, text)) = ui.info.cached_size.borrow().as_ref() {
+        if cached_path == path {
+            return text.clone();
+        }
+    }
+    let text = std::fs::metadata(path)
+        .ok()
+        .map_or(String::new(), |m| format_data_size(m.len()));
+    *ui.info.cached_size.borrow_mut() = Some((path.to_path_buf(), text.clone()));
+    text
+}
+
 /// `onInfoUpdated`: title, info bar and EXIF overlay contents.
 pub fn update(ui: &Ui) {
     let state = ui.state.borrow();
@@ -96,12 +131,15 @@ pub fn update(ui: &Ui) {
     let name = model.and_then(|m| m.current()).map(|e| e.name().to_owned());
     let path = state.current_path();
     let image = state.current_image();
-    let edited = state.edited.is_some();
+    let edited = state.edited.is_some() && image.is_some();
     drop(state);
 
     let Some(name) = name else {
         ui.window.set_title(Some("qimgv-rs"));
         ui.info.info_bar.set_text("No file opened.");
+        if ui.info.exif.is_visible() {
+            fill_exif(ui, None);
+        }
         return;
     };
     let pos = match (index, count) {
@@ -109,10 +147,7 @@ pub fn update(ui: &Ui) {
         _ => String::new(),
     };
     let res = image.as_ref().map_or(String::new(), |i| format!("{} x {}", i.width(), i.height()));
-    let size = path
-        .as_ref()
-        .and_then(|p| std::fs::metadata(p).ok())
-        .map_or(String::new(), |m| format_data_size(m.len()));
+    let size = file_size_text(ui, path.as_deref());
 
     let mut title = name.clone();
     if ui.window_title_extended_info {
@@ -152,6 +187,11 @@ pub fn update(ui: &Ui) {
 }
 
 fn fill_exif(ui: &Ui, path: Option<&std::path::Path>) {
+    let key = path.map(PathBuf::from);
+    if ui.info.cached_exif_path.borrow().as_ref() == Some(&key) {
+        return;
+    }
+    *ui.info.cached_exif_path.borrow_mut() = Some(key);
     let grid = &ui.info.exif;
     while let Some(child) = grid.first_child() {
         grid.remove(&child);
@@ -195,10 +235,14 @@ pub fn toggle_info_bar(ui: &Ui) {
     sync_info_bar(ui);
 }
 
-/// `onScaleChanged`: the indicator shows the zoom when it is not 100%.
+/// `onScaleChanged`: the indicator shows the zoom when an image is open and zoom != 100%.
 pub fn show_zoom(ui: &Ui) {
-    let scale = ui.canvas.view_scale();
     let label = &ui.info.zoom;
+    if ui.state.borrow().current_image().is_none() || ui.video.is_active() {
+        label.set_visible(false);
+        return;
+    }
+    let scale = ui.canvas.view_scale();
     if ui.zoom_indicator_mode == 0 || (scale - 1.0).abs() < f32::EPSILON {
         label.set_visible(false);
         return;
@@ -216,7 +260,7 @@ pub fn show_zoom(ui: &Ui) {
     }
 }
 
-/// Hide the pointer over the image after a second without motion.
+/// Hide the pointer over the image or playing video after a second without motion.
 pub fn install_cursor_autohide(ui: &Rc<Ui>) {
     if !ui.cursor_autohiding {
         return;
@@ -244,7 +288,8 @@ pub fn install_cursor_autohide(ui: &Rc<Ui>) {
             let Some(ui) = weak.upgrade() else {
                 return;
             };
-            let displaying = ui.state.borrow().current_image().is_some();
+            let displaying = ui.state.borrow().current_image().is_some()
+                || (ui.video.is_active() && !ui.video.is_controls_hovered());
             if displaying && ui.window.is_active() && !ui.crop.active.get() {
                 ui.canvas.set_cursor_from_name(Some("none"));
             }

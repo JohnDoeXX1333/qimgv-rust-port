@@ -94,32 +94,35 @@ impl ProcLoader {
     }
 }
 
-static LOADER: std::sync::OnceLock<Option<ProcLoader>> = std::sync::OnceLock::new();
+static LOADER: std::sync::OnceLock<Result<ProcLoader, String>> = std::sync::OnceLock::new();
+
+fn shared_loader() -> Result<&'static ProcLoader, String> {
+    LOADER.get_or_init(ProcLoader::new).as_ref().map_err(Clone::clone)
+}
 
 /// Process-wide GL entry point lookup for libmpv's render API.
 pub fn proc_address(name: &str) -> *mut std::ffi::c_void {
-    LOADER
-        .get_or_init(|| ProcLoader::new().ok())
-        .as_ref()
+    shared_loader()
+        .ok()
         .map_or(ptr::null_mut(), |loader| loader.proc_address(name).cast_mut())
 }
 
 pub struct Renderer {
-    loader: ProcLoader,
     gl: glow::Context,
 }
 
 impl Renderer {
     /// Creates the GL context wrapper. Must be called with the GLArea's context current.
     pub fn new() -> Result<Self, String> {
-        let loader = ProcLoader::new()?;
+        let loader = shared_loader()?;
         let gl = unsafe { glow::Context::from_loader_function(|name| loader.proc_address(name)) };
-        Ok(Self { loader, gl })
+        Ok(Self { gl })
     }
 
     /// Reports the facts the R1 gate checks: a current context, a nonzero framebuffer and the
     /// proc-address source.
     pub fn diagnostics(&self) -> String {
+        let loader_desc = shared_loader().map_or_else(|_| "none".to_owned(), ProcLoader::describe);
         unsafe {
             let version = self.gl.get_parameter_string(glow::VERSION);
             let renderer = self.gl.get_parameter_string(glow::RENDERER);
@@ -129,9 +132,8 @@ impl Renderer {
             self.gl
                 .get_parameter_i32_slice(glow::VIEWPORT, &mut viewport);
             format!(
-                "proc-address loader: {}; GL_VERSION=\"{version}\"; GL_VENDOR=\"{vendor}\"; \
-                 GL_RENDERER=\"{renderer}\"; bound framebuffer={framebuffer}; viewport={viewport:?}",
-                self.loader.describe()
+                "proc-address loader: {loader_desc}; GL_VERSION=\"{version}\"; GL_VENDOR=\"{vendor}\"; \
+                 GL_RENDERER=\"{renderer}\"; bound framebuffer={framebuffer}; viewport={viewport:?}"
             )
         }
     }

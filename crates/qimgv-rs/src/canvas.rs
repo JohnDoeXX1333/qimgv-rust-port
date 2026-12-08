@@ -1,22 +1,20 @@
 //! Image canvas: draws the current image through the GSK snapshot pipeline at the zoom and
 //! position of [`View`], in physical pixels.
 //!
-//! The image path does not use `GtkGLArea`: a GLArea's framebuffer is sized with the integer
-//! surface scale factor (2 here) and then resampled to the compositor's fractional 1.6, which
-//! loses exact pixel mapping. The canvas reads the fractional surface scale, snaps the image
-//! origin to the surface pixel grid and draws in physical units.
-//!
-//! Shrunk images are pre-scaled off the main thread with the user's `scalingFilter`, as
-//! upstream's scaler does (`requestScaling`, `upstream/qimgv/gui/viewers/imageviewerv2.cpp:
-//! 468-477`); until the result arrives, and for enlargements, GSK scales the original.
+//! Uses zero-copy `GdkMemoryTexture` creation (`glib::Bytes::from_owned(image.rgba_arc())`),
+//! `R8g8b8x8` for opaque images so GSK skips alpha blending, a dedicated latest-wins
+//! prescaling worker with strip-level atomic cancellation (never starving GIO's blocking
+//! pool), and avoids re-arming `scale_timer` during pans/scrolls where `scaled_size` does
+//! not change.
 
 use std::cell::{Cell, RefCell};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use gtk4 as gtk;
 use gtk::gdk;
-use gtk::gio;
 use gtk::glib;
 use gtk::graphene;
 use gtk::gsk;
@@ -24,7 +22,7 @@ use gtk::prelude::*;
 use gtk::subclass::prelude::*;
 
 use qimgv_core::DecodedImage;
-use qimgv_decode::scale::scale_level;
+use qimgv_decode::scale::scale_level_cancelable;
 
 use crate::view::{Fit, View, ViewSettings};
 
@@ -32,6 +30,126 @@ use crate::view::{Fit, View, ViewSettings};
 const SCALE_DELAY: Duration = Duration::from_millis(80);
 /// `ANIMATION_SPEED`, milliseconds.
 const SCROLL_ANIMATION_MS: f64 = 150.0;
+
+static NEXT_CANVAS_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static CANVASES: RefCell<HashMap<u64, glib::WeakRef<ImageCanvas>>> = RefCell::default();
+}
+
+fn register_canvas(canvas: &ImageCanvas) -> u64 {
+    let id = NEXT_CANVAS_ID.fetch_add(1, Ordering::Relaxed);
+    CANVASES.with(|m| {
+        m.borrow_mut().insert(id, canvas.downgrade());
+    });
+    id
+}
+
+fn unregister_canvas(id: u64) {
+    if id != 0 {
+        CANVASES.with(|m| {
+            m.borrow_mut().remove(&id);
+        });
+    }
+}
+
+struct PrescaleJob {
+    generation: u64,
+    source: Arc<DecodedImage>,
+    width: u32,
+    height: u32,
+    level: i32,
+}
+
+struct PrescaleSlot {
+    job: Option<PrescaleJob>,
+    closed: bool,
+}
+
+struct PrescaleWorker {
+    slot: Arc<(Mutex<PrescaleSlot>, Condvar)>,
+    generation: Arc<AtomicU64>,
+    canvas_id: u64,
+}
+
+impl PrescaleWorker {
+    fn new(canvas_id: u64) -> Self {
+        let slot = Arc::new((Mutex::new(PrescaleSlot { job: None, closed: false }), Condvar::new()));
+        let generation = Arc::new(AtomicU64::new(0));
+        let worker_slot = Arc::clone(&slot);
+        let worker_gen = Arc::clone(&generation);
+        let _ = std::thread::Builder::new()
+            .name("qimgv-prescale".into())
+            .spawn(move || loop {
+                let job = {
+                    let (lock, ready) = &*worker_slot;
+                    let mut state = lock.lock().expect("prescale lock");
+                    while state.job.is_none() && !state.closed {
+                        state = ready.wait(state).expect("prescale wait");
+                    }
+                    if state.closed {
+                        return;
+                    }
+                    state.job.take().expect("job present")
+                };
+                if worker_gen.load(Ordering::Relaxed) != job.generation {
+                    continue;
+                }
+                let Some(scaled) = scale_level_cancelable(
+                    &job.source,
+                    job.width,
+                    job.height,
+                    job.level,
+                    (&worker_gen, job.generation),
+                ) else {
+                    continue;
+                };
+                if worker_gen.load(Ordering::Relaxed) != job.generation {
+                    continue;
+                }
+                let gen = job.generation;
+                glib::MainContext::default().invoke(move || {
+                    CANVASES.with(|m| {
+                        if let Some(canvas) = m.borrow().get(&canvas_id).and_then(glib::WeakRef::upgrade) {
+                            canvas.finish_prescale(gen, scaled);
+                        }
+                    });
+                });
+            });
+        Self { slot, generation, canvas_id }
+    }
+
+    fn cancel(&self) -> u64 {
+        let next = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Ok(mut state) = self.slot.0.lock() {
+            state.job = None;
+        }
+        next
+    }
+
+    fn submit(&self, source: Arc<DecodedImage>, width: u32, height: u32, level: i32) -> u64 {
+        let gen = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let (lock, ready) = &*self.slot;
+        if let Ok(mut state) = lock.lock() {
+            state.job = Some(PrescaleJob { generation: gen, source, width, height, level });
+            ready.notify_one();
+        }
+        gen
+    }
+}
+
+impl Drop for PrescaleWorker {
+    fn drop(&mut self) {
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        let (lock, ready) = &*self.slot;
+        if let Ok(mut state) = lock.lock() {
+            state.closed = true;
+            state.job = None;
+        }
+        ready.notify_all();
+        unregister_canvas(self.canvas_id);
+    }
+}
 
 struct Scaled {
     texture: gdk::Texture,
@@ -61,7 +179,7 @@ mod imp {
         pub animated: Cell<bool>,
         pub smooth_animated: Cell<bool>,
         pub has_alpha: Cell<bool>,
-        pub generation: Cell<u64>,
+        pub(super) worker: RefCell<Option<PrescaleWorker>>,
         /// Size of the pre-scale job in flight, if any.
         pub pending: Cell<Option<(u32, u32)>>,
         pub scale_timer: RefCell<Option<glib::SourceId>>,
@@ -101,8 +219,6 @@ mod imp {
                 return;
             };
             let scale = surface_scale(&*widget);
-            // Physical position of this widget's origin on the surface. At a fractional scale
-            // it is usually not a whole pixel, so drawing snaps to the surface pixel grid.
             let (surface_x, surface_y) = native.surface_transform();
             let origin = widget
                 .compute_point(&native, &graphene::Point::zero())
@@ -122,7 +238,6 @@ mod imp {
                 _ => (texture.clone(), self.live_filter(view.scale())),
             };
 
-            // One snapshot unit is one physical pixel after scale(1/scale).
             snapshot.save();
             snapshot.push_clip(&graphene::Rect::new(
                 0.0,
@@ -149,7 +264,6 @@ mod imp {
     }
 
     impl ImageCanvas {
-        /// `selectTransformationMode` for the live (not pre-scaled) image.
         fn live_filter(&self, scale: f32) -> gsk::ScalingFilter {
             if self.animated.get() {
                 let smooth = self.smooth_animated.get() && (scale <= 1.0 || self.smooth_upscaling.get());
@@ -194,8 +308,10 @@ impl ImageCanvas {
         canvas.set_hexpand(true);
         canvas.set_vexpand(true);
         canvas.set_focusable(true);
+        let id = register_canvas(&canvas);
         let imp = canvas.imp();
         *imp.view.borrow_mut() = Some(View::new(settings));
+        *imp.worker.borrow_mut() = Some(PrescaleWorker::new(id));
         imp.scaling_filter.set(scaling_filter);
         imp.smooth_upscaling.set(smooth_upscaling);
         imp.draw_grid.set(draw_grid);
@@ -210,23 +326,34 @@ impl ImageCanvas {
     /// Re-reads the widget size and surface scale into the view.
     pub fn sync_viewport(&self) {
         let dpr = self.dpr();
-        let (w, h) = (f64::from(self.width()) * dpr, f64::from(self.height()) * dpr);
-        self.with_view(|view| view.set_viewport(w.round(), h.round()));
+        let (w, h) = ((f64::from(self.width()) * dpr).round(), (f64::from(self.height()) * dpr).round());
+        self.with_view(|view| view.set_viewport(w, h));
     }
 
-    /// Runs `f` on the view, then redraws and schedules a pre-scale.
+    /// Runs `f` on the view, redraws, and schedules a pre-scale ONLY when `scaled_size` changed.
     pub fn with_view<R>(&self, f: impl FnOnce(&mut View) -> R) -> R {
-        let result = {
+        let (result, size_changed) = {
             let mut view = self.imp().view.borrow_mut();
-            f(view.as_mut().expect("view exists"))
+            let view = view.as_mut().expect("view exists");
+            let before = view.scaled_size();
+            let result = f(view);
+            let after = view.scaled_size();
+            (result, before != after)
         };
         self.queue_draw();
-        self.schedule_scaling();
+        if size_changed {
+            self.schedule_scaling();
+        }
         result
     }
 
-    /// Draws the canvas into `snapshot` directly, bypassing GTK's cached render node (which
-    /// stays stale while the compositor sends no frame callbacks). Used by the capture hook.
+    /// Mutates view metadata (e.g. `set_zoom_anchor`) without redrawing or re-arming timers.
+    pub fn update_view_silent<R>(&self, f: impl FnOnce(&mut View) -> R) -> R {
+        let mut view = self.imp().view.borrow_mut();
+        f(view.as_mut().expect("view exists"))
+    }
+
+    /// Draws the canvas into `snapshot` directly, bypassing GTK's cached render node.
     pub fn render_into(&self, snapshot: &gtk::Snapshot) {
         self.imp().snapshot(snapshot);
     }
@@ -240,11 +367,12 @@ impl ImageCanvas {
         self.imp().smooth_animated.set(smooth);
     }
 
-    /// Replaces the image with another frame of the same animation, keeping zoom and
-    /// position.
-    pub fn set_frame(&self, image: Arc<DecodedImage>) {
+    /// Replaces the displayed frame with an already-built `gdk::Texture` (zero-copy,
+    /// zero GPU re-upload for cached looping animation frames).
+    pub fn set_texture_frame(&self, image: Arc<DecodedImage>, texture: gdk::Texture) {
         let imp = self.imp();
-        *imp.texture.borrow_mut() = Some(texture_from(&image));
+        *imp.texture.borrow_mut() = Some(texture);
+        imp.has_alpha.set(image.has_alpha());
         *imp.scaled.borrow_mut() = None;
         *imp.source.borrow_mut() = Some(image);
         self.queue_draw();
@@ -257,7 +385,9 @@ impl ImageCanvas {
         imp.scaling_filter.set(next);
         *imp.scaled.borrow_mut() = None;
         imp.pending.set(None);
-        imp.generation.set(imp.generation.get() + 1);
+        if let Some(worker) = imp.worker.borrow().as_ref() {
+            worker.cancel();
+        }
         self.queue_draw();
         self.request_scaling();
         next
@@ -293,16 +423,28 @@ impl ImageCanvas {
     pub fn show_image(&self, image: Arc<DecodedImage>) {
         let imp = self.imp();
         self.stop_animation();
+        if let Some(id) = imp.scale_timer.take() {
+            id.remove();
+        }
         *imp.texture.borrow_mut() = Some(texture_from(&image));
-        imp.has_alpha.set(image.rgba().chunks_exact(4).any(|p| p[3] != 255));
+        imp.has_alpha.set(image.has_alpha());
         *imp.scaled.borrow_mut() = None;
         imp.pending.set(None);
-        imp.generation.set(imp.generation.get() + 1);
+        if let Some(worker) = imp.worker.borrow().as_ref() {
+            worker.cancel();
+        }
         let (w, h) = (image.width(), image.height());
         *imp.source.borrow_mut() = Some(image);
-        self.sync_viewport();
-        self.with_view(|view| view.show_image(w, h));
-        // The first pre-scale for a new image runs without the debounce delay.
+        let dpr = self.dpr();
+        let (vw, vh) = ((f64::from(self.width()) * dpr).round(), (f64::from(self.height()) * dpr).round());
+        {
+            let mut view = imp.view.borrow_mut();
+            let view = view.as_mut().expect("view exists");
+            view.set_viewport(vw, vh);
+            view.show_image(w, h);
+        }
+        self.queue_draw();
+        // The first pre-scale for a new image runs immediately without the debounce delay.
         self.request_scaling();
     }
 
@@ -310,11 +452,16 @@ impl ImageCanvas {
     pub fn clear(&self) {
         let imp = self.imp();
         self.stop_animation();
+        if let Some(id) = imp.scale_timer.take() {
+            id.remove();
+        }
         *imp.texture.borrow_mut() = None;
         *imp.scaled.borrow_mut() = None;
         *imp.source.borrow_mut() = None;
         imp.pending.set(None);
-        imp.generation.set(imp.generation.get() + 1);
+        if let Some(worker) = imp.worker.borrow().as_ref() {
+            worker.cancel();
+        }
         if let Some(view) = imp.view.borrow_mut().as_mut() {
             view.close_image();
         }
@@ -324,6 +471,9 @@ impl ImageCanvas {
     /// Debounced `requestScaling` (`scaleTimer`, 80 ms).
     fn schedule_scaling(&self) {
         let imp = self.imp();
+        if imp.animated.get() || imp.source.borrow().is_none() {
+            return;
+        }
         if let Some(id) = imp.scale_timer.take() {
             id.remove();
         }
@@ -337,11 +487,13 @@ impl ImageCanvas {
         *imp.scale_timer.borrow_mut() = Some(id);
     }
 
-    /// Pre-scales the source with the user's filter when the view shrinks it. Results for an
-    /// outdated size or image are dropped, like upstream's single-slot scaler.
+    /// Pre-scales the source with the user's filter when the view shrinks it. Latest-wins
+    /// worker aborts obsolete jobs between strips.
     fn request_scaling(&self) {
         let imp = self.imp();
-        // Before the first allocation the view fits a 1x1 viewport; nothing useful to scale.
+        if let Some(id) = imp.scale_timer.take() {
+            id.remove();
+        }
         if self.width() <= 1 || self.height() <= 1 {
             return;
         }
@@ -369,35 +521,29 @@ impl ImageCanvas {
             return;
         }
         imp.pending.set(Some((w, h)));
-        let generation = imp.generation.get() + 1;
-        imp.generation.set(generation);
         let level = imp.scaling_filter.get();
-        let canvas = self.downgrade();
-        glib::spawn_future_local(async move {
-            let job = gio::spawn_blocking(move || {
-                let started = std::time::Instant::now();
-                let scaled = scale_level(&source, w, h, level);
-                (scaled, started.elapsed())
-            });
-            let Ok((scaled, took)) = job.await else {
-                return;
-            };
-            eprintln!("prescaled to {w}x{h} with filter {level} in {} ms", took.as_millis());
-            let Some(canvas) = canvas.upgrade() else {
-                return;
-            };
-            let imp = canvas.imp();
-            if imp.generation.get() != generation {
-                return;
-            }
-            imp.pending.set(None);
-            *imp.scaled.borrow_mut() = Some(Scaled {
-                texture: texture_from(&scaled),
-                width: scaled.width() as i32,
-                height: scaled.height() as i32,
-            });
-            canvas.queue_draw();
+        if let Some(worker) = imp.worker.borrow().as_ref() {
+            worker.submit(source, w, h, level);
+        }
+    }
+
+    fn finish_prescale(&self, generation: u64, scaled: DecodedImage) {
+        let imp = self.imp();
+        let current = imp
+            .worker
+            .borrow()
+            .as_ref()
+            .map(|w| w.generation.load(Ordering::Relaxed));
+        if current != Some(generation) {
+            return;
+        }
+        imp.pending.set(None);
+        *imp.scaled.borrow_mut() = Some(Scaled {
+            texture: texture_from(&scaled),
+            width: scaled.width() as i32,
+            height: scaled.height() as i32,
         });
+        self.queue_draw();
     }
 
     /// `scrollSmooth`: animate a viewport move of (dx, dy) physical pixels over 150 ms with
@@ -474,12 +620,20 @@ fn append_checkerboard(snapshot: &gtk::Snapshot, width: f32, height: f32, scale:
     snapshot.pop();
 }
 
+/// Zero-copy `GdkMemoryTexture` wrapping `DecodedImage`'s shared `Arc<[u8]>`.
+/// Opaque images already have `alpha == 255`, so `R8g8b8a8Premultiplied` avoids a
+/// premultiplication pass on GPU upload.
 pub fn texture_from(image: &DecodedImage) -> gdk::Texture {
-    let bytes = glib::Bytes::from(image.rgba());
+    let bytes = glib::Bytes::from_owned(image.rgba_arc());
+    let format = if image.has_alpha() {
+        gdk::MemoryFormat::R8g8b8a8
+    } else {
+        gdk::MemoryFormat::R8g8b8a8Premultiplied
+    };
     gdk::MemoryTexture::new(
         image.width() as i32,
         image.height() as i32,
-        gdk::MemoryFormat::R8g8b8a8,
+        format,
         &bytes,
         image.width() as usize * 4,
     )

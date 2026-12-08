@@ -3,7 +3,7 @@
 //! the write fails. The format follows the extension; JPEG uses `JPEGSaveQuality`.
 
 use std::fs::{self, File};
-use std::io::{self, BufWriter};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use image::codecs::jpeg::JpegEncoder;
@@ -11,6 +11,28 @@ use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ExtendedColorType, ImageEncoder};
 use md5::{Digest, Md5};
 use qimgv_core::DecodedImage;
+
+#[derive(Clone, Copy)]
+enum SaveFormat {
+    Jpeg,
+    Png,
+}
+
+fn format_for_path(path: &Path) -> io::Result<SaveFormat> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    match ext.as_str() {
+        "jpg" | "jpeg" => Ok(SaveFormat::Jpeg),
+        "png" => Ok(SaveFormat::Png),
+        other => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("cannot save .{other} files"),
+        )),
+    }
+}
 
 /// Upstream's backup path: `destPath + "_" + md5(destPath)` in hex.
 pub fn backup_path(dest: &Path) -> PathBuf {
@@ -23,16 +45,22 @@ pub fn backup_path(dest: &Path) -> PathBuf {
 
 /// Saves `image` to `dest`. Supported extensions: jpg, jpeg, png.
 pub fn save(image: &DecodedImage, dest: &Path, jpeg_quality: u8) -> io::Result<()> {
-    save_with(dest, |path| encode(image, path, jpeg_quality))
+    // Validate the format before touching the filesystem so unsupported extensions
+    // never leave a 0-byte truncated file or create an unnecessary backup.
+    let fmt = format_for_path(dest)?;
+    save_with(dest, |path| encode(image, path, fmt, jpeg_quality))
 }
 
 /// The backup and restore protocol around an arbitrary writer.
+/// Moves the existing file to `<dest>_<md5>` (instant rename, zero duplicate I/O and safe
+/// under ENOSPC), writes the new file, then deletes the backup on success or renames it
+/// back on failure.
 fn save_with(dest: &Path, write: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
     let backup = backup_path(dest);
     let original_exists = dest.exists();
     if original_exists {
         let _ = fs::remove_file(&backup);
-        fs::copy(dest, &backup)?;
+        fs::rename(dest, &backup)?;
     }
     let result = write(dest);
     if original_exists {
@@ -40,32 +68,44 @@ fn save_with(dest: &Path, write: impl FnOnce(&Path) -> io::Result<()>) -> io::Re
             fs::remove_file(&backup)?;
         } else {
             let _ = fs::remove_file(dest);
-            fs::copy(&backup, dest)?;
-            fs::remove_file(&backup)?;
+            fs::rename(&backup, dest)?;
         }
+    } else if result.is_err() {
+        let _ = fs::remove_file(dest);
     }
     result
 }
 
-fn encode(image: &DecodedImage, path: &Path, jpeg_quality: u8) -> io::Result<()> {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
-    let file = BufWriter::new(File::create(path)?);
+fn encode(image: &DecodedImage, path: &Path, fmt: SaveFormat, jpeg_quality: u8) -> io::Result<()> {
+    let mut file = BufWriter::new(File::create(path)?);
     let (w, h) = (image.width(), image.height());
-    let result = match ext.as_str() {
-        "jpg" | "jpeg" => {
-            // JPEG has no alpha; Qt drops it the same way.
-            let rgb: Vec<u8> = image.rgba().chunks(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
-            JpegEncoder::new_with_quality(file, jpeg_quality).write_image(&rgb, w, h, ExtendedColorType::Rgb8)
+    let result = match fmt {
+        SaveFormat::Jpeg => {
+            // JPEG has no alpha; Qt drops it the same way. Pre-allocate exact capacity.
+            let src = image.rgba();
+            let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
+            for p in src.chunks_exact(4) {
+                rgb.extend_from_slice(&p[..3]);
+            }
+            JpegEncoder::new_with_quality(&mut file, jpeg_quality).write_image(&rgb, w, h, ExtendedColorType::Rgb8)
         }
-        "png" => PngEncoder::new_with_quality(file, CompressionType::Default, FilterType::Adaptive)
-            .write_image(image.rgba(), w, h, ExtendedColorType::Rgba8),
-        other => return Err(io::Error::new(io::ErrorKind::Unsupported, format!("cannot save .{other} files"))),
+        SaveFormat::Png => {
+            if image.has_alpha() {
+                PngEncoder::new_with_quality(&mut file, CompressionType::Default, FilterType::Adaptive)
+                    .write_image(image.rgba(), w, h, ExtendedColorType::Rgba8)
+            } else {
+                let src = image.rgba();
+                let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
+                for p in src.chunks_exact(4) {
+                    rgb.extend_from_slice(&p[..3]);
+                }
+                PngEncoder::new_with_quality(&mut file, CompressionType::Default, FilterType::Adaptive)
+                    .write_image(&rgb, w, h, ExtendedColorType::Rgb8)
+            }
+        }
     };
-    result.map_err(io::Error::other)
+    result.map_err(io::Error::other)?;
+    file.flush()
 }
 
 #[cfg(test)]
@@ -114,6 +154,15 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(fs::read(&dest).unwrap(), b"original bytes");
         assert!(!backup_path(&dest).exists());
+    }
+
+    #[test]
+    fn unsupported_extension_leaves_no_empty_file() {
+        let dir = tmp("unsupported");
+        let dest = dir.join("x.webp");
+        let err = save(&pixel(), &dest, 95).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(!dest.exists());
     }
 
     #[test]

@@ -83,20 +83,30 @@ pub fn update_general(text: &str, changes: &[(&str, Value)]) -> String {
 }
 
 /// Byte-preserving variant of [`update_general`]: leaves non-UTF-8 lines (such as Qt
-/// `@Variant(...)` blobs in `[Scripts]`) untouched byte-for-byte.
+/// `@Variant(...)` blobs in `[Scripts]`) untouched byte-for-byte. Preserves UTF-8 BOMs,
+/// treats bare pre-section keys as `[General]`, and updates the last matching duplicate key
+/// (matching `IniFile::parse` precedence).
 pub fn update_general_bytes(raw: &[u8], changes: &[(&str, Value)]) -> Vec<u8> {
-    let trailing_newline = raw.ends_with(b"\n");
-    let body = raw.strip_suffix(b"\n").unwrap_or(raw);
+    let (bom, content) = match raw.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        Some(rest) => (&[0xEF, 0xBB, 0xBF][..], rest),
+        None => (&[][..], raw),
+    };
+    let trailing_newline = content.ends_with(b"\n");
+    let body = content.strip_suffix(b"\n").unwrap_or(content);
     let mut lines: Vec<Vec<u8>> = if body.is_empty() {
         Vec::new()
     } else {
         body.split(|&b| b == b'\n').map(|l| l.to_vec()).collect()
     };
     let mut section_start = None;
+    let mut first_section = None;
     let mut section_end = lines.len();
     for (i, line) in lines.iter().enumerate() {
         let trimmed = trim_ascii_bytes(line);
         if trimmed.starts_with(b"[") {
+            if first_section.is_none() {
+                first_section = Some(i);
+            }
             if section_start.is_some() {
                 section_end = i;
                 break;
@@ -106,17 +116,20 @@ pub fn update_general_bytes(raw: &[u8], changes: &[(&str, Value)]) -> Vec<u8> {
             }
         }
     }
-    let start = match section_start {
-        Some(s) => s,
+    let has_bare_keys = (0..first_section.unwrap_or(lines.len()))
+        .any(|i| lines[i].contains(&b'='));
+    let (key_start, mut section_end) = match section_start {
+        Some(s) => (s + 1, section_end),
+        None if has_bare_keys => (0, first_section.unwrap_or(lines.len())),
         None => {
             lines.insert(0, b"[General]".to_vec());
-            section_end = 1;
-            0
+            (1, 1)
         }
     };
     for (key, value) in changes {
         let new_line = format!("{key}={}", value.to_ini()).into_bytes();
-        let existing = (start + 1..section_end).find(|&i| {
+        // Match the last occurrence so precedence agrees with `IniFile::parse`.
+        let existing = (key_start..section_end).rev().find(|&i| {
             lines[i]
                 .iter()
                 .position(|&b| b == b'=')
@@ -127,7 +140,7 @@ pub fn update_general_bytes(raw: &[u8], changes: &[(&str, Value)]) -> Vec<u8> {
             None => {
                 // Keep the blank line that separates sections after the new key.
                 let mut at = section_end;
-                while at > start + 1 && trim_ascii_bytes(&lines[at - 1]).is_empty() {
+                while at > key_start && trim_ascii_bytes(&lines[at - 1]).is_empty() {
                     at -= 1;
                 }
                 lines.insert(at, new_line);
@@ -135,8 +148,10 @@ pub fn update_general_bytes(raw: &[u8], changes: &[(&str, Value)]) -> Vec<u8> {
             }
         }
     }
-    let mut out = lines.join(&b'\n');
-    if trailing_newline || raw.is_empty() {
+    let mut out = Vec::with_capacity(bom.len() + raw.len() + 64);
+    out.extend_from_slice(bom);
+    out.extend_from_slice(&lines.join(&b'\n'));
+    if trailing_newline || content.is_empty() {
         out.push(b'\n');
     }
     out
@@ -240,5 +255,18 @@ mod tests {
         let out = update_general_bytes(raw, &[("blurBackground", Value::Bool(false))]);
         assert!(out.starts_with(b"[General]\nblurBackground=false\n"));
         assert!(out.ends_with(b"[Scripts]\nscript\\1\\value=@Variant(\x00\x00\x00\x7f\xff\xfe)\n"));
+    }
+
+    #[test]
+    fn handles_utf8_bom_bare_keys_and_duplicate_precedence() {
+        let bom_raw = b"\xEF\xBB\xBF[General]\nfoo=1\nfoo=2\n\n[Controls]\na=b\n";
+        let out = update_general_bytes(bom_raw, &[("foo", Value::Int(9))]);
+        assert!(out.starts_with(b"\xEF\xBB\xBF[General]\nfoo=1\nfoo=9\n"));
+        let ini = crate::IniFile::parse(&out);
+        assert_eq!(ini.int_or("foo", 0), 9);
+
+        let bare = b"blurBackground=true\n\n[Controls]\na=b\n";
+        let out2 = update_general_bytes(bare, &[("blurBackground", Value::Bool(false))]);
+        assert_eq!(out2, b"blurBackground=false\n\n[Controls]\na=b\n");
     }
 }

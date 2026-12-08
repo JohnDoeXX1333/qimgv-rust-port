@@ -60,6 +60,7 @@ pub struct Ui {
     pub config_read_at: Cell<Option<std::time::SystemTime>>,
     pub theme: crate::theme::ThemeProvider,
     pub theme_watcher: RefCell<Option<notify::RecommendedWatcher>>,
+    pub theme_watch_id: Cell<u64>,
     pub scripts: Vec<qimgv_config::scripts::Script>,
     pub transfer: crate::fileops::TransferOverlay,
     pub confirm_trash: bool,
@@ -77,7 +78,10 @@ pub struct Ui {
     pub info_bar_windowed: bool,
     pub slideshow: RefCell<Option<glib::SourceId>>,
     pub watcher: RefCell<Option<notify::RecommendedWatcher>>,
-    pub watch_generation: Cell<u64>,
+    pub watch_id: Cell<u64>,
+    /// Set of paths currently wanted (current file + preloaded neighbors), checked at the
+    /// start of GIO decode workers so stale preloads during fast scrolling abort immediately.
+    pub wanted_decodes: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>>,
     pub show_save_overlay: bool,
     pub jpeg_quality: u8,
 }
@@ -152,7 +156,7 @@ fn install_scroll(ui: &Rc<Ui>) {
             }
             if ui.image_scrolling == 2 && dy != 0.0 {
                 let down = dy > 0.0;
-                let scrollable = ui.canvas.with_view(|view| view.can_scroll_vertically(down));
+                let scrollable = ui.canvas.read_view(|view| view.can_scroll_vertically(down)).unwrap_or(false);
                 if scrollable {
                     let distance = dy.signum()
                         * WHEEL_NOTCH_DISTANCE
@@ -189,9 +193,12 @@ fn install_clicks(ui: &Rc<Ui>) {
             gesture.set_state(gtk::EventSequenceState::Claimed);
             return;
         }
-        // Let interactive overlay controls (media bar, save bar) handle their own clicks.
+        // Let interactive overlay controls (media bar, save bar, context menu, thumb strip)
+        // handle their own clicks without triggering viewer shortcuts or video pause.
         if point_inside(&press_ui.video.controls, &press_ui.window, x, y)
             || point_inside(&press_ui.save_overlay, &press_ui.window, x, y)
+            || point_inside(&press_ui.menu, &press_ui.window, x, y)
+            || point_inside(&press_ui.panel.scroller, &press_ui.window, x, y)
         {
             return;
         }
@@ -218,6 +225,8 @@ fn install_clicks(ui: &Rc<Ui>) {
     click.connect_released(move |gesture, _, x, y| {
         if point_inside(&release_ui.video.controls, &release_ui.window, x, y)
             || point_inside(&release_ui.save_overlay, &release_ui.window, x, y)
+            || point_inside(&release_ui.menu, &release_ui.window, x, y)
+            || point_inside(&release_ui.panel.scroller, &release_ui.window, x, y)
         {
             return;
         }
@@ -258,7 +267,7 @@ fn install_canvas_pointer(ui: &Rc<Ui>) {
     pan.connect_drag_update(move |_, ox, oy| {
         let (lx, ly) = last.get();
         last.set((ox, oy));
-        if pan_canvas.with_view(|view| view.scaled_image_fits()) {
+        if pan_canvas.read_view(|view| view.scaled_image_fits()).unwrap_or(true) {
             return;
         }
         let dpr = pan_canvas.dpr();
@@ -277,7 +286,7 @@ fn install_canvas_pointer(ui: &Rc<Ui>) {
         begin_last.set(0.0);
         begin_zooming.set(false);
         let dpr = begin_canvas.dpr();
-        begin_canvas.with_view(|view| view.set_zoom_anchor((x * dpr, y * dpr)));
+        begin_canvas.update_view_silent(|view| view.set_zoom_anchor((x * dpr, y * dpr)));
     });
     let (zoom_canvas, zoom_ui) = (canvas.clone(), ui.clone());
     zoom.connect_drag_update(move |_, _, oy| {
@@ -317,7 +326,9 @@ fn dispatch(ui: &Rc<Ui>, token: &str) -> bool {
     let Some(binding) = ui.shortcuts.get(token).cloned() else {
         return false;
     };
-    eprintln!("action {} <- {token}", binding.name());
+    if crate::debug_enabled() {
+        eprintln!("action {} <- {token}", binding.name());
+    }
     match binding {
         Binding::Action(action) => run(ui, action),
         Binding::Script(name) => run_script(ui, &name),
@@ -325,8 +336,8 @@ fn dispatch(ui: &Rc<Ui>, token: &str) -> bool {
     true
 }
 
-/// `ScriptManager::runScript`: the command with `%file%` replaced; blocking scripts are
-/// waited for up to 10 s off the main thread, others run detached.
+/// `ScriptManager::runScript`: the command with `%file%` replaced; always reaps the child
+/// process off the main thread so long-running blocking scripts never leave zombies.
 pub fn run_script(ui: &Ui, name: &str) {
     let Some(script) = ui.scripts.iter().find(|s| s.name == name).cloned() else {
         return;
@@ -340,16 +351,11 @@ pub fn run_script(ui: &Ui, name: &str) {
     };
     match std::process::Command::new(program).args(rest).spawn() {
         Ok(mut child) => {
-            eprintln!("script {name}: {}", args.join(" "));
+            if crate::debug_enabled() {
+                eprintln!("script {name}: {}", args.join(" "));
+            }
             std::thread::spawn(move || {
-                if script.blocking {
-                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-                    while matches!(child.try_wait(), Ok(None)) && std::time::Instant::now() < deadline {
-                        std::thread::sleep(std::time::Duration::from_millis(20));
-                    }
-                } else {
-                    let _ = child.wait();
-                }
+                let _ = child.wait();
             });
         }
         Err(error) => crate::show_status(&ui.status, &format!("Error: unable to run {program}: {error}")),
@@ -358,7 +364,9 @@ pub fn run_script(ui: &Ui, name: &str) {
 
 /// Runs an action from outside the shortcut path (menus), logged like a shortcut.
 pub fn run_action(ui: &Rc<Ui>, action: Action) {
-    eprintln!("action {} <- menu", action.as_str());
+    if crate::debug_enabled() {
+        eprintln!("action {} <- menu", action.as_str());
+    }
     run(ui, action);
 }
 
@@ -437,7 +445,7 @@ fn run(ui: &Rc<Ui>, action: Action) {
         | Action::VolumeUp
         | Action::VolumeDown
         | Action::ToggleMute => {
-            if !crate::video::action(ui, action) && !crate::movie::action(ui, action) {
+            if !crate::video::action(ui, action) && !crate::movie::action(ui, action) && crate::debug_enabled() {
                 eprintln!("action {}: no video or animation playing", action.as_str());
             }
         }
@@ -463,6 +471,8 @@ fn run(ui: &Rc<Ui>, action: Action) {
     }
     crate::crop::redraw(ui);
     crate::info::show_zoom(ui);
-    let scale = canvas.view_scale();
-    eprintln!("view: fit {:?}, scale {scale:.4}", canvas.fit());
+    if crate::debug_enabled() {
+        let scale = canvas.view_scale();
+        eprintln!("view: fit {:?}, scale {scale:.4}", canvas.fit());
+    }
 }

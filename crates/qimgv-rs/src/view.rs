@@ -218,6 +218,9 @@ impl View {
 
     pub fn close_image(&mut self) {
         self.image = None;
+        if self.lock == Lock::None {
+            self.scale = 1.0;
+        }
     }
 
     /// `resizeEvent`. Sizes are physical pixels.

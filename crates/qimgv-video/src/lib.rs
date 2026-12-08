@@ -9,12 +9,20 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use libmpv2::events::{Event, PropertyData};
 use libmpv2::render::{OpenGLInitParams, RenderContext, RenderParam, RenderParamApiType};
 use libmpv2::{Format, Mpv};
 
 pub use qimgv_core::{AUDIO_EXTENSIONS, VIDEO_EXTENSIONS, is_audio_path, is_media_path, is_video_path};
+
+static DEBUG_MPV: OnceLock<bool> = OnceLock::new();
+
+#[inline]
+fn debug_mpv() -> bool {
+    *DEBUG_MPV.get_or_init(|| std::env::var_os("QIMGV_RS_DEBUG_MPV").is_some())
+}
 
 /// Resolves GL entry points for mpv (GDK4 has no public `get_proc_address`).
 pub type ProcAddress = fn(&str) -> *mut c_void;
@@ -102,6 +110,19 @@ impl Player {
     /// directory (`mpv.conf`, `scripts/`, `script-opts/`) only when it holds an `mpv.conf`.
     /// Options explicitly set in `mpv.conf` take precedence over qimgv's defaults.
     pub fn new(muted: bool, volume: i64, mpv_config_dir: &Path) -> Result<Self, String> {
+        Self::new_with_options(muted, volume, mpv_config_dir, true)
+    }
+
+    /// Like [`Self::new`], with `respect_conf_audio` controlling whether `mpv.conf`'s
+    /// `mute`/`volume` keys override the caller's values (true on first player creation,
+    /// false after the user has adjusted volume/mute in-session so VRAM teardown preserves
+    /// their setting).
+    pub fn new_with_options(
+        muted: bool,
+        volume: i64,
+        mpv_config_dir: &Path,
+        respect_conf_audio: bool,
+    ) -> Result<Self, String> {
         // libmpv refuses to create a handle unless LC_NUMERIC is "C" (client.h), and GTK
         // has set the locale from the environment by now.
         unsafe {
@@ -121,7 +142,7 @@ impl Player {
         .map_err(|e| format!("mpv init: {e}"))?;
         let mpv_ptr = Box::into_raw(Box::new(mpv));
         let mut player = Self { render: None, mpv: mpv_ptr };
-        if let Err(err) = player.configure(muted, volume, &conf_opts) {
+        if let Err(err) = player.configure(muted, volume, &conf_opts, respect_conf_audio) {
             drop(player);
             return Err(err);
         }
@@ -133,7 +154,13 @@ impl Player {
         unsafe { &*self.mpv }
     }
 
-    fn configure(&mut self, muted: bool, volume: i64, conf_opts: &HashMap<String, String>) -> Result<(), String> {
+    fn configure(
+        &mut self,
+        muted: bool,
+        volume: i64,
+        conf_opts: &HashMap<String, String>,
+        respect_conf_audio: bool,
+    ) -> Result<(), String> {
         let mpv = self.mpv();
         let set = |name: &str, value: &str| {
             mpv.set_property(name, value).map_err(|e| format!("mpv {name}: {e}"))
@@ -163,7 +190,7 @@ impl Player {
                 let _ = mpv.set_property(key, value);
             }
         }
-        if std::env::var_os("QIMGV_RS_DEBUG_MPV").is_some() {
+        if debug_mpv() {
             set("terminal", "yes")?;
             set("msg-level", "all=v")?;
         }
@@ -173,10 +200,10 @@ impl Player {
         if !conf_opts.contains_key("keep-open") {
             set("keep-open", "no")?;
         }
-        if !conf_opts.contains_key("mute") {
+        if !respect_conf_audio || !conf_opts.contains_key("mute") {
             mpv.set_property("mute", muted).map_err(|e| format!("mpv mute: {e}"))?;
         }
-        if !conf_opts.contains_key("volume") {
+        if !respect_conf_audio || !conf_opts.contains_key("volume") {
             mpv.set_property("volume", volume.clamp(0, 100) as f64)
                 .map_err(|e| format!("mpv volume: {e}"))?;
         }
@@ -234,7 +261,7 @@ impl Player {
 
     /// `MpvWidget::paintGL`: draws the current frame into framebuffer `fbo`.
     pub fn render(&self, fbo: i32, width: i32, height: i32) {
-        if std::env::var_os("QIMGV_RS_DEBUG_MPV").is_some() {
+        if debug_mpv() {
             eprintln!("render fbo {fbo} {width}x{height}");
         }
         if let Some(render) = &self.render {
@@ -342,6 +369,16 @@ impl Player {
             .filter(|s| !s.is_empty())
     }
 
+    /// Returns the track's title metadata tag if mpv read one (never falls back to filename).
+    pub fn title(&self) -> Option<String> {
+        self.mpv()
+            .get_property::<String>("metadata/by-key/title")
+            .ok()
+            .or_else(|| self.mpv().get_property::<String>("metadata/by-key/TITLE").ok())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    }
+
     /// Drains mpv's event queue without blocking (`on_mpv_events`).
     pub fn poll_events(&self) -> Vec<PlayerEvent> {
         let mut out = Vec::new();
@@ -426,5 +463,10 @@ mod tests {
         // Verify repeated create + drop succeeds without leaking or crashing.
         let player2 = Player::new(false, 50, &dir).unwrap();
         assert_eq!(player2.volume(), 33);
+        drop(player2);
+        // After an in-session user change, `respect_conf_audio = false` preserves user volume/mute.
+        let player3 = Player::new_with_options(true, 65, &dir, false).unwrap();
+        assert_eq!(player3.volume(), 65);
+        assert!(player3.muted());
     }
 }

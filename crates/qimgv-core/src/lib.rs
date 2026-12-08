@@ -10,29 +10,56 @@ pub use action::{Action, UnknownAction};
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// Zero-copy shared RGBA8 pixel buffer backed by `Arc<Vec<u8>>`.
+/// Wrapping `Vec<u8>` directly avoids the full-buffer reallocation and copy that
+/// `Arc::<[u8]>::from(Vec<u8>)` performs, while still implementing `AsRef<[u8]> + Send + 'static`
+/// for zero-copy `glib::Bytes::from_owned(...)`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SharedRgba(Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for SharedRgba {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
 
 /// A decoded, orientation-corrected image in RGBA8 order, rows top to bottom.
 ///
 /// Decode applies the EXIF orientation before handing the raster to the viewer, matching
 /// upstream's `ImageLib::exifRotated` step in `qimgv/sourcecontainers/imagestatic.cpp`.
+/// Pixel bytes are stored in [`SharedRgba`] so cloning and handing buffers to GTK's
+/// `GdkMemoryTexture` via `glib::Bytes::from_owned` is zero-copy.
 #[derive(Clone, PartialEq, Eq)]
 pub struct DecodedImage {
     width: u32,
     height: u32,
-    rgba: Vec<u8>,
+    rgba: SharedRgba,
+    has_alpha: bool,
 }
 
 impl DecodedImage {
-    /// Builds an image, checking that the buffer length matches its dimensions.
+    /// Builds an image, checking that the buffer length matches its dimensions and scanning
+    /// for any non-opaque alpha channel off the UI thread.
     pub fn from_rgba(width: u32, height: u32, rgba: Vec<u8>) -> Option<Self> {
+        let has_alpha = rgba.chunks_exact(4).any(|p| p[3] != 255);
+        Self::from_rgba_with_alpha(width, height, rgba, has_alpha)
+    }
+
+    /// Builds an image with a known transparency flag, avoiding a full-image alpha scan when
+    /// the source format cannot carry alpha (e.g. JPEG, RGB PNG, BMP, RAW).
+    pub fn from_rgba_with_alpha(width: u32, height: u32, rgba: Vec<u8>, has_alpha: bool) -> Option<Self> {
         let expected = usize::try_from(width)
             .ok()?
             .checked_mul(usize::try_from(height).ok()?)?
             .checked_mul(4)?;
-        (rgba.len() == expected).then_some(Self {
+        (rgba.len() == expected).then(|| Self {
             width,
             height,
-            rgba,
+            rgba: SharedRgba(Arc::new(rgba)),
+            has_alpha,
         })
     }
 
@@ -45,13 +72,27 @@ impl DecodedImage {
     }
 
     /// Tightly packed RGBA8 pixels, `width * height * 4` bytes.
+    #[inline]
     pub fn rgba(&self) -> &[u8] {
-        &self.rgba
+        self.rgba.as_ref()
+    }
+
+    /// Shared handle to the RGBA8 pixel buffer for zero-copy texture upload.
+    #[inline]
+    pub fn rgba_arc(&self) -> SharedRgba {
+        self.rgba.clone()
+    }
+
+    /// Whether any pixel has `alpha < 255` (computed at decode time, O(1) to query).
+    #[inline]
+    pub fn has_alpha(&self) -> bool {
+        self.has_alpha
     }
 
     /// Bytes held by the pixel buffer; used for the allocation limit report.
+    #[inline]
     pub fn byte_len(&self) -> usize {
-        self.rgba.len()
+        self.rgba.0.len()
     }
 }
 
@@ -60,7 +101,7 @@ impl fmt::Debug for DecodedImage {
         f.debug_struct("DecodedImage")
             .field("width", &self.width)
             .field("height", &self.height)
-            .field("bytes", &self.rgba.len())
+            .field("bytes", &self.rgba.0.len())
             .finish()
     }
 }

@@ -87,7 +87,11 @@ pub fn connect(ui: &Rc<Ui>) {
 pub fn toggle(ui: &Ui) {
     if ui.crop.active.get() {
         leave(ui);
-    } else if ui.state.borrow().current_image().is_some() {
+    } else if !ui.movie.is_active()
+        && !ui.video.is_active()
+        && !crate::folder_mode(ui)
+        && ui.state.borrow().current_image().is_some()
+    {
         ui.crop.active.set(true);
         ui.crop.selection.set(None);
         ui.crop_overlay.set_visible(true);
@@ -102,7 +106,7 @@ pub fn leave(ui: &Ui) {
 }
 
 /// Crop-mode keys, checked before the shortcut registry. Returns whether the key was used.
-pub fn handle_key(ui: &Ui, keyval: gdk::Key, state: gdk::ModifierType) -> bool {
+pub fn handle_key(ui: &Rc<Ui>, keyval: gdk::Key, state: gdk::ModifierType) -> bool {
     if !ui.crop.active.get() {
         return false;
     }
@@ -130,13 +134,12 @@ pub fn handle_key(ui: &Ui, keyval: gdk::Key, state: gdk::ModifierType) -> bool {
     }
 }
 
-fn apply(ui: &Ui, save: bool) {
+fn apply(ui: &Rc<Ui>, save: bool) {
     let Some((x, y, w, h)) = ui.crop.selection.get() else {
         return;
     };
     leave(ui);
     crate::edits::apply(ui, |image| edit::cropped(image, x, y, w, h));
-    eprintln!("cropped to {w}x{h} at {x},{y}");
     if save {
         crate::edits::save_current(ui, None);
     }

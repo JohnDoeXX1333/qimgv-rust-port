@@ -1685,6 +1685,7 @@ dependencies = [
  "png",
  "qimgv-core",
  "rawler",
+ "rayon",
  "resvg",
 ]
 

@@ -37,20 +37,22 @@ pub fn print(ui: &Rc<Ui>) {
     }
     // Cairo wants premultiplied BGRA (native-endian ARGB32).
     let mut data = Vec::with_capacity(image.rgba().len());
-    for p in image.rgba().chunks_exact(4) {
-        let a = u16::from(p[3]);
-        let pre = |c: u8| ((u16::from(c) * a + 127) / 255) as u8;
-        data.extend_from_slice(&[pre(p[2]), pre(p[1]), pre(p[0]), p[3]]);
+    if image.has_alpha() {
+        for p in image.rgba().chunks_exact(4) {
+            let a = u16::from(p[3]);
+            let pre = |c: u8| ((u16::from(c) * a + 127) / 255) as u8;
+            data.extend_from_slice(&[pre(p[2]), pre(p[1]), pre(p[0]), p[3]]);
+        }
+    } else {
+        for p in image.rgba().chunks_exact(4) {
+            data.extend_from_slice(&[p[2], p[1], p[0], 255]);
+        }
     }
     let stride = w * 4;
+    let format = if image.has_alpha() { cairo::Format::ARgb32 } else { cairo::Format::Rgb24 };
+    let surface = cairo::ImageSurface::create_for_data(data, format, w, h, stride).ok();
     operation.connect_draw_page(move |_, context, _| {
-        let Ok(surface) = cairo::ImageSurface::create_for_data(
-            data.clone(),
-            cairo::Format::ARgb32,
-            w,
-            h,
-            stride,
-        ) else {
+        let Some(surface) = surface.as_ref() else {
             return;
         };
         let cr = context.cairo_context();
@@ -58,7 +60,7 @@ pub fn print(ui: &Rc<Ui>) {
         let scale = (pw / f64::from(w)).min(ph / f64::from(h));
         cr.translate((pw - f64::from(w) * scale) / 2.0, (ph - f64::from(h) * scale) / 2.0);
         cr.scale(scale, scale);
-        let _ = cr.set_source_surface(&surface, 0.0, 0.0);
+        let _ = cr.set_source_surface(surface, 0.0, 0.0);
         let _ = cr.paint();
     });
     let action = match std::env::var("QIMGV_RS_PRINT_TO") {

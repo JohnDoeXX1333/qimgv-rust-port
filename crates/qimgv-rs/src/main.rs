@@ -2,8 +2,7 @@
 //!
 //! Opens a file or a directory, draws one image through the GSK snapshot pipeline at
 //! physical-pixel geometry and runs actions through the user's qimgv shortcut config (read
-//! only). A small empty `GtkGLArea` stays in the corner: it proves the desktop GL context
-//! and proc-address loading that the M5 video path needs.
+//! only by default; opt-in saving via `--write-config`).
 
 mod canvas;
 mod controls;
@@ -26,8 +25,8 @@ mod viewer;
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::rc::Rc;
+use std::sync::{Arc, OnceLock};
 
 use gtk4 as gtk;
 use gtk::gdk::prelude::*;
@@ -44,6 +43,13 @@ use viewer::ViewerState;
 
 const WINDOW_WIDTH: i32 = 800;
 const WINDOW_HEIGHT: i32 = 600;
+
+static DEBUG_LOG: OnceLock<bool> = OnceLock::new();
+
+#[inline]
+pub(crate) fn debug_enabled() -> bool {
+    *DEBUG_LOG.get_or_init(|| std::env::var_os("QIMGV_RS_DEBUG").is_some())
+}
 
 const USAGE: &str = "\
 qimgv-rs - minimal GTK4 image viewer
@@ -69,7 +75,6 @@ enum Command {
     ListActions,
     TestShortcut(String),
 }
-
 
 fn main() -> glib::ExitCode {
     let (command, config_dir) = match parse_args() {
@@ -103,13 +108,8 @@ fn main() -> glib::ExitCode {
         Command::View(path) => path,
     };
     prefer_desktop_gl();
-    // Test hook: GUI tests run under a separate app id so a compositor rule can route only
-    // test windows (dialogs included) to an off-screen workspace.
     let app_id = std::env::var("QIMGV_RS_APP_ID").unwrap_or_else(|_| "io.github.qimgv_rs.QimgvRs".into());
-    // NON_UNIQUE: every launch is its own process with its own window, as in upstream
-    // qimgv. A unique app forwards a second launch to the first process as a bare
-    // `activate`, which drops the new path and reopens the first file; it also keeps
-    // closed windows' leaked mpv players alive inside that one long-lived process.
+    // NON_UNIQUE: every launch is its own process with its own window, as in upstream qimgv.
     let app = gtk::Application::builder()
         .application_id(app_id)
         .flags(gio::ApplicationFlags::NON_UNIQUE)
@@ -129,10 +129,8 @@ fn load_config(dir: Option<&Path>) -> Config {
 }
 
 /// On NVIDIA EGL, GDK prepares the display's shared GL context as GLES first, after which a
-/// GLArea cannot get a desktop GL context (`GLArea::set_allowed_apis` does not help, and
-/// `gdk_display_prepare_gl` takes no API argument). `GDK_DEBUG=gl-prefer-gl` makes GSK and
-/// the GLArea share desktop GL. Must run before GTK initializes, while the process is still
-/// single-threaded. Reversible default: remove this call to return to GDK's own choice.
+/// GLArea cannot get a desktop GL context. `GDK_DEBUG=gl-prefer-gl` makes GSK and the GLArea
+/// share desktop GL. Must run before GTK initializes, while the process is still single-threaded.
 fn prefer_desktop_gl() {
     const FLAG: &str = "gl-prefer-gl";
     let value = match std::env::var("GDK_DEBUG") {
@@ -230,8 +228,10 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) 
             .or_else(|| qimgv_decode::thumbnail::ThumbnailCache::default_dir(settings.cache_dir.as_deref()));
         dir.map(qimgv_decode::thumbnail::ThumbnailCache::new)
     }).flatten();
-    if let Some(cache) = &cache {
-        eprintln!("thumbnail cache {}", cache.dir().display());
+    if debug_enabled() {
+        if let Some(cache) = &cache {
+            eprintln!("thumbnail cache {}", cache.dir().display());
+        }
     }
     let thumbs = thumbs::Thumbnails::new(
         usize::try_from(settings.thumbnailer_threads).unwrap_or(4),
@@ -335,6 +335,7 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) 
         config_read_at: std::cell::Cell::new(config.read_at),
         theme: theme_provider,
         theme_watcher: RefCell::new(None),
+        theme_watch_id: std::cell::Cell::new(0),
         scripts: qimgv_config::scripts::scripts(&config.settings_ini),
         folder_end_action: settings.folder_end_action,
         loop_slideshow: settings.loop_slideshow,
@@ -342,7 +343,8 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) 
         info_bar_windowed: settings.info_bar_windowed,
         slideshow: RefCell::new(None),
         watcher: RefCell::new(None),
-        watch_generation: std::cell::Cell::new(0),
+        watch_id: std::cell::Cell::new(0),
+        wanted_decodes: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         show_save_overlay: settings.show_save_overlay,
         jpeg_quality: u8::try_from(settings.jpeg_save_quality).unwrap_or(95),
     });
@@ -373,19 +375,32 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) 
             sync_panel(&ui);
         }
     });
-    eprintln!(
-        "config {}: {} shortcuts, memory limit {limit_mib} MiB",
-        config.dir.display(),
-        ui.shortcuts.len()
-    );
+    if debug_enabled() {
+        eprintln!(
+            "config {}: {} shortcuts, memory limit {limit_mib} MiB",
+            config.dir.display(),
+            ui.shortcuts.len()
+        );
+    }
 
     if let Some(path) = path.as_deref() {
         let opened = ui.state.borrow_mut().open(path);
         match opened {
             Ok(()) => {
                 sync_paths(&ui);
-                load_current_sync(&ui);
-                load_current(&ui);
+                let is_media = ui
+                    .state
+                    .borrow()
+                    .current_path()
+                    .is_some_and(|p| qimgv_core::is_media_path(&p));
+                if is_media {
+                    load_current(&ui);
+                } else if ui.state.borrow().current_path().is_some() {
+                    load_current_sync(&ui);
+                    preload_neighbors(&ui);
+                } else {
+                    clear_viewer(&ui, Some("the directory contains no supported images"));
+                }
                 navigation::watch(&ui);
             }
             Err(error) => show_status(&status, &error),
@@ -396,12 +411,15 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) 
 
     controls::install(&ui);
 
-    // The mpv handle outlives the window (it is leaked per process), so stop playback
-    // here: no audio may continue between the close and the process exit.
     let close_ui = Rc::downgrade(&ui);
     window.connect_close_request(move |_| {
         if let Some(ui) = close_ui.upgrade() {
             video::stop(&ui);
+            movie::stop(&ui);
+            theme::unregister_watcher(ui.theme_watch_id.replace(0));
+            navigation::unregister_watcher(ui.watch_id.replace(0));
+            *ui.theme_watcher.borrow_mut() = None;
+            *ui.watcher.borrow_mut() = None;
         }
         glib::Propagation::Proceed
     });
@@ -410,14 +428,18 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) 
     window.connect_map(move |window| {
         focus_canvas.grab_focus();
         if let Some(surface) = window.surface() {
-            eprintln!(
-                "surface scale {}, integer scale factor {}",
-                surface.scale(),
-                surface.scale_factor()
-            );
+            if debug_enabled() {
+                eprintln!(
+                    "surface scale {}, integer scale factor {}",
+                    surface.scale(),
+                    surface.scale_factor()
+                );
+            }
             let canvas = focus_canvas.clone();
             surface.connect_scale_notify(move |surface| {
-                eprintln!("surface scale changed to {}", surface.scale());
+                if debug_enabled() {
+                    eprintln!("surface scale changed to {}", surface.scale());
+                }
                 canvas.sync_viewport();
             });
         }
@@ -437,9 +459,7 @@ fn build_window(app: &gtk::Application, path: Option<PathBuf>, config: &Config) 
 }
 
 /// Test hook (`QIMGV_RS_CAPTURE=PATH`): renders the image canvas with the window's own GSK
-/// renderer at the fractional surface scale, the buffer Hyprland presents 1:1, so pixel
-/// checks work while the window sits on a workspace that is not shown. The canvas is drawn
-/// directly because GTK's cached render node goes stale without frame callbacks.
+/// renderer at the fractional surface scale.
 fn capture(window: &gtk::ApplicationWindow, canvas: &ImageCanvas, path: &Path) -> Result<String, String> {
     let scale = window.surface().ok_or("no surface")?.scale();
     let origin = canvas
@@ -459,6 +479,22 @@ fn capture(window: &gtk::ApplicationWindow, canvas: &ImageCanvas, path: &Path) -
     Ok(format!("{pw}x{ph} at scale {scale}"))
 }
 
+/// Resets the viewer to an empty state (used when opening/entering an empty directory,
+/// deleting the last file, or failing to decode the current file).
+pub(crate) fn clear_viewer(ui: &Ui, message: Option<&str>) {
+    video::stop(ui);
+    movie::stop(ui);
+    crop::leave(ui);
+    menu::hide(ui);
+    ui.save_overlay.set_visible(false);
+    ui.state.borrow_mut().clear_current_image();
+    ui.canvas.clear();
+    info::update(ui);
+    info::show_zoom(ui);
+    if let Some(msg) = message {
+        show_status(&ui.status, msg);
+    }
+}
 
 /// `open`: a file chooser; the chosen file or folder opens like a command-line path.
 pub(crate) fn open_dialog(ui: &Rc<Ui>) {
@@ -476,12 +512,20 @@ pub(crate) fn open_dialog(ui: &Rc<Ui>) {
 
 /// Opens a file or directory as if passed on the command line.
 pub(crate) fn open_path(ui: &Rc<Ui>, path: &Path) {
+    crop::leave(ui);
+    menu::hide(ui);
     let opened = ui.state.borrow_mut().open(path);
     match opened {
         Ok(()) => {
+            navigation::reset_shuffle(ui);
             ui.thumbs.clear();
+            info::invalidate_cache(ui);
             sync_paths(ui);
-            load_current(ui);
+            if ui.state.borrow().current_path().is_some() {
+                load_current(ui);
+            } else {
+                clear_viewer(ui, Some("the directory contains no supported images"));
+            }
             navigation::watch(ui);
         }
         Err(error) => show_status(&ui.status, &error),
@@ -495,6 +539,8 @@ pub(crate) fn folder_mode(ui: &Ui) -> bool {
 
 /// `folderView` action: switch between the image and the folder grid.
 pub(crate) fn toggle_folder_view(ui: &Ui) {
+    crop::leave(ui);
+    menu::hide(ui);
     if folder_mode(ui) {
         ui.stack.set_visible_child_name("document");
         ui.folder.detach();
@@ -536,7 +582,6 @@ pub(crate) fn sync_paths(ui: &Ui) {
 }
 
 fn open_index(ui: &Rc<Ui>, index: u32, from_folder: bool) {
-    eprintln!("open index {index} (grid selected {})", ui.folder.selection.selected());
     let selected = ui
         .state
         .borrow_mut()
@@ -557,19 +602,17 @@ fn open_index(ui: &Rc<Ui>, index: u32, from_folder: bool) {
 
 /// Shows the current file synchronously (startup, as upstream's first load).
 pub(crate) fn load_current_sync(ui: &Rc<Ui>) {
-    if ui.state.borrow().current_path().is_some_and(|p| qimgv_core::is_media_path(&p)) {
-        return;
-    }
     let result = ui.state.borrow_mut().reload_current();
     match result {
         Ok(image) => display(ui, image),
-        Err(error) => show_status(&ui.status, &error),
+        Err(error) => clear_viewer(ui, Some(&error)),
     }
 }
 
 /// `Core::loadFileIndex(index, async=true, preload=usePreloader)`: show the current file
 /// from the cache or decode it on a worker, preload its neighbors, unload the rest.
 pub(crate) fn load_current(ui: &Rc<Ui>) {
+    crop::leave(ui);
     let (path, cached) = {
         let state = ui.state.borrow();
         let path = state.current_path();
@@ -577,18 +620,17 @@ pub(crate) fn load_current(ui: &Rc<Ui>) {
         (path, cached)
     };
     let Some(path) = path else {
+        clear_viewer(ui, Some("the directory contains no supported images"));
         return;
     };
     if qimgv_core::is_media_path(&path) {
-        {
-            let mut state = ui.state.borrow_mut();
-            state.original = None;
-            state.edited = None;
-        }
+        ui.state.borrow_mut().clear_current_image();
+        ui.save_overlay.set_visible(false);
         movie::stop(ui);
         ui.canvas.clear();
         video::play(ui, &path);
         info::update(ui);
+        info::show_zoom(ui);
         if let Some(index) = ui.state.borrow().model.as_ref().and_then(|m| m.index()) {
             if ui.panel.is_attached() {
                 ui.panel.select(index as u32);
@@ -600,41 +642,73 @@ pub(crate) fn load_current(ui: &Rc<Ui>) {
     video::stop(ui);
     match cached {
         Some(image) => {
-            let shown = ui.state.borrow().original.as_ref().is_some_and(|o| Arc::ptr_eq(o, &image));
+            let shown = {
+                let state = ui.state.borrow();
+                state.image_path.as_deref() == Some(path.as_path())
+                    && state.original.as_ref().is_some_and(|o| Arc::ptr_eq(o, &image))
+            };
             if !shown {
-                ui.state.borrow_mut().set_current_image(image.clone());
+                ui.state.borrow_mut().set_current_image(path, image.clone());
                 display(ui, image);
             }
         }
-        None => decode_async(ui, path, true),
+        None => {
+            // Clear stale previous image metadata immediately so Save/Edit/Print can never
+            // operate on the previous file's pixels while the new file decodes.
+            ui.state.borrow_mut().clear_current_image();
+            movie::stop(ui);
+            ui.save_overlay.set_visible(false);
+            info::update(ui);
+            info::show_zoom(ui);
+            sync_wanted_decodes(ui);
+            decode_async(ui, path);
+        }
     }
     preload_neighbors(ui);
 }
 
-/// `usePreloader`: decode next and previous (video and audio excluded), unload the rest,
-/// log the resident set.
+/// Updates the shared `wanted_decodes` set so any queued GIO worker whose path is no longer
+/// current or an adjacent neighbor aborts before touching the filesystem or allocating RAM.
+fn sync_wanted_decodes(ui: &Ui) {
+    let state = ui.state.borrow();
+    if let Ok(mut wanted) = ui.wanted_decodes.lock() {
+        wanted.clear();
+        if let Some(cur) = state.current_path() {
+            wanted.insert(cur);
+        }
+        if ui.use_preloader {
+            wanted.extend(state.neighbors());
+        }
+    }
+}
+
+/// `usePreloader`: decode next and previous (video and audio excluded), unload the rest.
 fn preload_neighbors(ui: &Rc<Ui>) {
+    sync_wanted_decodes(ui);
     if ui.use_preloader {
         let neighbors = ui.state.borrow().neighbors();
         for neighbor in neighbors.into_iter().filter(|p| !qimgv_core::is_media_path(p)) {
-            decode_async(ui, neighbor, false);
+            decode_async(ui, neighbor);
         }
     }
     ui.state.borrow_mut().retain_resident(ui.use_preloader);
-    let state = ui.state.borrow();
-    let mut resident: Vec<String> = state
-        .cache
-        .keys()
-        .chain(state.loading.iter())
-        .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-        .collect();
-    resident.sort();
-    resident.dedup();
-    eprintln!("resident: {}", resident.join(" "));
+    if debug_enabled() {
+        let state = ui.state.borrow();
+        let mut resident: Vec<String> = state
+            .cache
+            .keys()
+            .chain(state.loading.iter())
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect();
+        resident.sort();
+        resident.dedup();
+        eprintln!("resident: {}", resident.join(" "));
+    }
 }
 
-/// Decodes `path` on the GIO worker pool. `show` displays it if it is still current.
-fn decode_async(ui: &Rc<Ui>, path: PathBuf, show: bool) {
+/// Decodes `path` on the GIO worker pool; skips obsolete jobs before decoding and displays
+/// the result only if it is still current.
+fn decode_async(ui: &Rc<Ui>, path: PathBuf) {
     let (limit, jxl_animation) = {
         let mut state = ui.state.borrow_mut();
         if state.cache.contains_key(&path) || !state.loading.insert(path.clone()) {
@@ -642,10 +716,18 @@ fn decode_async(ui: &Rc<Ui>, path: PathBuf, show: bool) {
         }
         (state.limit_bytes(), state.jxl_animation)
     };
+    let wanted = Arc::clone(&ui.wanted_decodes);
     let weak = Rc::downgrade(ui);
     glib::spawn_future_local(async move {
         let job_path = path.clone();
-        let result = gio::spawn_blocking(move || viewer::decode_file(&job_path, limit, jxl_animation)).await;
+        let result = gio::spawn_blocking(move || {
+            let still_wanted = wanted.lock().is_ok_and(|set| set.contains(&job_path));
+            if !still_wanted {
+                return Ok(None);
+            }
+            viewer::decode_file(&job_path, limit, jxl_animation).map(Some)
+        })
+        .await;
         let Some(ui) = weak.upgrade() else {
             return;
         };
@@ -655,10 +737,8 @@ fn decode_async(ui: &Rc<Ui>, path: PathBuf, show: bool) {
             state.current_path().as_deref() == Some(path.as_path())
         };
         match result {
-            Ok(Ok(loaded)) => {
-                let image = loaded.image;
-                eprintln!("loaded {} ({}x{})", path.display(), image.width(), image.height());
-                let image = Arc::new(image);
+            Ok(Ok(Some(loaded))) => {
+                let image = Arc::new(loaded.image);
                 let keep = {
                     let state = ui.state.borrow();
                     is_current || state.neighbors().contains(&path)
@@ -668,14 +748,23 @@ fn decode_async(ui: &Rc<Ui>, path: PathBuf, show: bool) {
                     state.cache.insert(path.clone(), image.clone());
                     if let Some(frames) = loaded.frames {
                         state.frames.insert(path.clone(), Arc::new(frames));
+                    } else {
+                        state.frames.remove(&path);
                     }
                 }
                 if is_current {
-                    ui.state.borrow_mut().set_current_image(image.clone());
+                    ui.state.borrow_mut().set_current_image(path, image.clone());
                     display(&ui, image);
                 }
             }
-            Ok(Err(error)) if is_current || show => show_status(&ui.status, &error),
+            Ok(Ok(None)) => {
+                // Skipped because navigation moved past it before the worker started;
+                // if the user navigated back to it in the meantime, re-trigger now.
+                if is_current {
+                    load_current(&ui);
+                }
+            }
+            Ok(Err(error)) if is_current => clear_viewer(&ui, Some(&error)),
             _ => {}
         }
     });
@@ -702,18 +791,27 @@ fn display(ui: &Rc<Ui>, image: Arc<qimgv_core::DecodedImage>) {
     info::show_zoom(ui);
 }
 
-/// `reloadImage` and external modification: drop the cached decode and load again.
+/// `reloadImage` and external modification: drop the cached decode, animation frames, and
+/// thumbnail, then load again.
 pub(crate) fn reload_current(ui: &Rc<Ui>) {
     let path = ui.state.borrow().current_path();
     if let Some(path) = path {
-        ui.state.borrow_mut().cache.remove(&path);
+        {
+            let mut state = ui.state.borrow_mut();
+            state.cache.remove(&path);
+            state.frames.remove(&path);
+            state.clear_current_image();
+        }
+        ui.thumbs.invalidate(&path);
+        info::invalidate_cache(ui);
     }
     load_current(ui);
 }
 
 pub(crate) fn show_status(status: &gtk::Label, message: &str) {
-    eprintln!("{message}");
+    if debug_enabled() {
+        eprintln!("{message}");
+    }
     status.set_text(message);
     status.set_visible(true);
 }
-
